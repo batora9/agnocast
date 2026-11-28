@@ -735,10 +735,20 @@ struct AttachSubscriberChannelRequest
  * appends the results, advances head, and then writes the eventfd. The
  * subscriber consumes slots and advances tail.
  *
+ * The unread slots are a keep-last window: when a push would leave more than
+ * the subscriber's depth unread, the daemon drops the oldest unread slots and
+ * clears their references, as a DDS reader history overwrites its oldest
+ * sample. Both sides move tail only by compare-and-swap, so each slot goes to
+ * exactly one of them: the subscriber uses the slots it read only if its swap
+ * succeeds, and the daemon clears a reference only after its own swap took
+ * that slot. A subscriber whose depth does not fit the ring
+ * (depth + AGNOCAST_PROTO_MAX_RECEIVE_NUM > AGNOCAST_PUSH_RING_SLOTS) is not
+ * windowed; for it a full depth still sends it back to the request.
+ *
  * ipc_pending sends the subscriber back to the request. The daemon sets it
- * whenever a result cannot travel in the ring (the ring or the subscriber's
- * keep-last depth is full, a new publisher's memory has to be mapped first,
- * more than AGNOCAST_PROTO_MAX_RECEIVE_NUM entries are due) and pushes nothing
+ * whenever a result cannot travel in the ring (the ring is full for a
+ * subscriber that is not windowed, a new publisher's memory has to be mapped
+ * first, more than AGNOCAST_PROTO_MAX_RECEIVE_NUM entries are due) and pushes nothing
  * while it is set; only a completed AGNOCAST_CMD_RECEIVE_MSG clears it. Every
  * slot is therefore older than whatever the request returns, provided the
  * subscriber loads ipc_pending before head and empties the ring before
@@ -759,7 +769,8 @@ struct AgnocastPushRing
   uint64_t head;        /* written by the daemon: next slot to fill */
   uint32_t ipc_pending; /* written by the daemon */
   uint8_t _pad0[52];
-  uint64_t tail; /* written by the subscriber: next slot to consume */
+  uint64_t tail; /* next slot to consume; the subscriber (consuming) and the
+                    daemon (dropping) move it, only by compare-and-swap */
   uint8_t _pad1[56];
   struct AgnocastPushSlot slots[AGNOCAST_PUSH_RING_SLOTS];
 };

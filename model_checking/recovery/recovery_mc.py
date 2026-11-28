@@ -15,6 +15,11 @@ Modelled, as in the implementation:
   - the daemon commits a publish, releases P's unreferenced entries beyond
     the depth, and pushes the entry into each subscriber's push ring (client
     memory) unless the subscriber is ipc_pending; the reply can be lost
+  - the push ring is a keep-last window: a push that would leave more than
+    the depth unread drops the oldest unread entries and clears their
+    references. Taking a slot and dropping it are each one step, as the
+    compare-and-swap on the ring's tail makes them: a slot goes to exactly
+    one side
   - a subscriber takes pushed entries (handing them to the user: recorded as
     held, as the newest from P, and in its receive position before use),
     releases held entries into its release ring (client memory, forgotten
@@ -36,12 +41,15 @@ Invariants:
   NoDup        no subscriber is handed one message twice
   RightAnswer  a repeated publish is answered with the entry of that message
   RefAgree     outside a recovery, the daemon references every held entry
+  Window       no push ring holds more than the depth unread
 
 Variants (each must violate an invariant, which shows the checks bite):
   --no-grace       serve publishes while clients are still reporting
   --no-pending     P does not report its pending address
   --no-delivered   subscribers do not report their newest entry from P
   --no-id-bound    accept a delivered entry at or below P's last answered id
+  --no-cas         the daemon drops a slot (clearing its reference) but the
+                   subscriber can still take it, as with a plain tail store
 """
 
 import argparse
@@ -74,7 +82,7 @@ import sys
 
 NSUB = 2
 ADDRS = 2
-DEPTH = 1
+DEPTH = 1  # set from --depth / --addrs in main()
 
 
 def entries_of(D):
@@ -289,7 +297,17 @@ class Model:
             if ipc:
                 continue
             ents, dcur[i], got = self.receive_core(ents, i, dcur[i])
-            S2[i] = (held, ring + got, rel, scur, newest, dlv, ipc, rr)
+            ring2 = ring + got
+            over = len(ring2) - DEPTH
+            if over > 0:
+                # Drop the oldest unread: the daemon won their slots.
+                for (e, a) in ring2[:over]:
+                    if e in ents:
+                        ea, refs = ents[e]
+                        ents[e] = (ea, refs - {i})
+                if not self.a.no_cas:
+                    ring2 = ring2[over:]
+            S2[i] = (held, ring2, rel, scur, newest, dlv, ipc, rr)
         D2 = (D[0], D[1], mk_entries(ents), cur, tuple(dcur), pend_addrs) + D[6:]
         P2 = P[:6] + ((eid, tuple(released)),)
         return (mem, P2, tuple(S2), D2, ghost) + tuple(events)
@@ -356,6 +374,8 @@ def check(st, events, names):
         for (e, a) in ring:
             if gmsg.get(e) is not None and mem[a] != gmsg[e]:
                 return f"MemSafe: S{i} was pushed entry {e} whose memory was reused"
+        if len(ring) > DEPTH and not getattr(check, "no_cas", False):
+            return f"Window: S{i}'s push ring holds {len(ring)} unread, more than depth {DEPTH}"
     for ev in events:
         if ev[0] == "deliver":
             _, i, m, e = ev
@@ -382,7 +402,13 @@ def main():
     ap.add_argument("--no-pending", action="store_true")
     ap.add_argument("--no-delivered", action="store_true")
     ap.add_argument("--no-id-bound", action="store_true")
+    ap.add_argument("--no-cas", action="store_true")
+    ap.add_argument("--depth", type=int, default=1)
+    ap.add_argument("--addrs", type=int, default=2)
     args = ap.parse_args()
+    global DEPTH, ADDRS
+    DEPTH, ADDRS = args.depth, args.addrs
+    check.no_cas = args.no_cas
     m = Model(args)
 
     init = m.init()

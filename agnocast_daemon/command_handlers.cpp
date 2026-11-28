@@ -482,6 +482,39 @@ void set_ipc_pending(SubscriberChannel & channel, bool pending)
   __atomic_store_n(&channel.shm->push.ipc_pending, pending ? 1U : 0U, __ATOMIC_RELEASE);
 }
 
+// Drops the oldest unread push slots so that `incoming` more leave at most the
+// subscriber's depth unread (see AgnocastPushRing). A slot is dropped only by
+// winning the compare-and-swap on tail, so the subscriber has not taken it and
+// never will; its reference is then cleared. false when the tail the
+// subscriber left is implausible. Caller holds channel.mtx.
+bool drop_oldest_pushed(
+  TopicWrapper * wrapper, const SubscriberInfo & sub, SubscriberChannel & channel,
+  uint32_t incoming)
+{
+  AgnocastPushRing & ring = channel.shm->push;
+  uint64_t tail = __atomic_load_n(&ring.tail, __ATOMIC_ACQUIRE);
+  for (;;) {
+    const uint64_t unread = channel.push_head - tail;
+    if (unread > AGNOCAST_PUSH_RING_SLOTS) return false;
+    if (unread == 0 || unread + incoming <= sub.qos_depth) return true;
+    const uint64_t drop = std::min<uint64_t>(unread, unread + incoming - sub.qos_depth);
+    // A failed swap reloads tail: the subscriber took some, so fewer may need dropping.
+    if (!__atomic_compare_exchange_n(
+          &ring.tail, &tail, tail + drop, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
+      continue;
+    }
+    for (uint64_t pos = tail; pos != tail + drop; pos++) {
+      EntryNode * en =
+        find_message_entry(wrapper->topic, channel.pushed_ids[pos % AGNOCAST_PUSH_RING_SLOTS]);
+      if (
+        en != nullptr && en->referencing_subscribers.test_and_clear(static_cast<size_t>(sub.id))) {
+        PERSIST(ref(*wrapper, *en, sub.id, false));
+      }
+    }
+    tail += drop;
+  }
+}
+
 // Runs the subscriber's receive at publish time and leaves the result in its
 // channel's push ring (see AgnocastPushRing). The caller holds the topic lock
 // exclusively and writes the subscriber's eventfd afterwards.
@@ -501,12 +534,15 @@ void push_receive(TopicWrapper * wrapper, SubscriberInfo & sub, MetadataStore & 
   AgnocastPushRing & ring = channel->shm->push;
   const uint64_t tail = __atomic_load_n(&ring.tail, __ATOMIC_ACQUIRE);
   const uint64_t unread = channel->push_head - tail;
-  // An implausible tail (the subscriber can write it) lands here as well. The
-  // depth check keeps a stalled subscriber from pinning more pushed entries
-  // than its keep-last depth; the request path then applies keep-last itself.
+  // A windowed subscriber's unread slots never exceed its depth: the oldest
+  // are dropped below to make room. Otherwise a full depth sends it back to
+  // the request, which applies keep-last itself. An implausible tail (the
+  // subscriber can write it) lands here as well.
+  const bool windowed = sub.qos_depth + AGNOCAST_PROTO_MAX_RECEIVE_NUM <= AGNOCAST_PUSH_RING_SLOTS;
   if (
-    unread > AGNOCAST_PUSH_RING_SLOTS || unread >= sub.qos_depth ||
-    AGNOCAST_PUSH_RING_SLOTS - unread < AGNOCAST_PROTO_MAX_RECEIVE_NUM) {
+    unread > AGNOCAST_PUSH_RING_SLOTS ||
+    (!windowed && (unread >= sub.qos_depth ||
+                   AGNOCAST_PUSH_RING_SLOTS - unread < AGNOCAST_PROTO_MAX_RECEIVE_NUM))) {
     set_ipc_pending(*channel, true);
     return;
   }
@@ -525,9 +561,22 @@ void push_receive(TopicWrapper * wrapper, SubscriberInfo & sub, MetadataStore & 
     return;
   }
 
+  if (windowed && !drop_oldest_pushed(wrapper, sub, *channel, resp.entry_num)) {
+    for (uint16_t i = 0; i < resp.entry_num; i++) {
+      EntryNode * en = find_message_entry(wrapper->topic, resp.entry_ids[i]);
+      if (
+        en != nullptr && en->referencing_subscribers.test_and_clear(static_cast<size_t>(sub.id))) {
+        PERSIST(ref(*wrapper, *en, sub.id, false));
+      }
+    }
+    set_ipc_pending(*channel, true);
+    return;
+  }
+
   uint64_t head = channel->push_head;
   for (uint16_t i = 0; i < resp.entry_num; i++, head++) {
     AgnocastPushSlot & slot = ring.slots[head % AGNOCAST_PUSH_RING_SLOTS];
+    channel->pushed_ids[head % AGNOCAST_PUSH_RING_SLOTS] = resp.entry_ids[i];
     __atomic_store_n(&slot.entry_id, resp.entry_ids[i], __ATOMIC_RELAXED);
     __atomic_store_n(&slot.entry_addr, resp.entry_addrs[i], __ATOMIC_RELAXED);
     __atomic_store_n(&slot.publisher_id, resp.publisher_ids[i], __ATOMIC_RELAXED);

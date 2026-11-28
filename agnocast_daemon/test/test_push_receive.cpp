@@ -3,6 +3,8 @@
 
 #include <gtest/gtest.h>
 
+#include <vector>
+
 using agnocast_test::attach_channel;
 using agnocast_test::ChannelFixture;
 using agnocast_test::kChannelNode;
@@ -19,6 +21,11 @@ constexpr uint64_t kMsgStride = 64;
 uint64_t ring_head(const TestChannel & ch)
 {
   return __atomic_load_n(&ch.shm->push.head, __ATOMIC_ACQUIRE);
+}
+
+uint64_t ring_tail(const TestChannel & ch)
+{
+  return __atomic_load_n(&ch.shm->push.tail, __ATOMIC_ACQUIRE);
 }
 
 bool ring_ipc_pending(const TestChannel & ch)
@@ -98,34 +105,87 @@ TEST_F(PushReceiveTest, PublishPushesTheReceiveResult)
   EXPECT_EQ(resp.entry_num, 0U);
 }
 
-TEST_F(PushReceiveTest, UnreadDepthSendsTheSubscriberBackToTheRequest)
+TEST_F(PushReceiveTest, FullDepthDropsTheOldestUnreadSlot)
+{
+  catch_up();
+  std::vector<int64_t> ids;
+  for (uint32_t i = 0; i < kSubDepth; i++) ids.push_back(publish_next());
+  EXPECT_EQ(ring_head(ch), kSubDepth);
+  EXPECT_EQ(ring_tail(ch), 0U);
+
+  // A stalled subscriber keeps the newest depth messages, as a DDS reader
+  // history does: the oldest unread slot is dropped and its reference cleared.
+  const int64_t newest = publish_next();
+  EXPECT_FALSE(ring_ipc_pending(ch));
+  EXPECT_EQ(ring_head(ch), kSubDepth + 1);
+  EXPECT_EQ(ring_tail(ch), 1U);
+  EXPECT_EQ(h.entry_rc(kChannelTopic, ids[0], sub_id), 0);
+  EXPECT_EQ(h.entry_rc(kChannelTopic, newest, sub_id), 1);
+
+  // The publisher keeps only its last message, so the dropped one goes back
+  // to it on the next publish.
+  const int64_t after = publish_next();
+  EXPECT_EQ(h.entry_rc(kChannelTopic, ids[0], sub_id), -1);
+
+  // The subscriber now reads the newest depth messages, oldest first.
+  for (uint32_t i = 0; i < kSubDepth; i++) {
+    const AgnocastPushSlot slot = consume(ch);
+    const int64_t want = (i + 2 < kSubDepth) ? ids[i + 2] : (i + 2 == kSubDepth ? newest : after);
+    EXPECT_EQ(slot.entry_id, want);
+  }
+  EXPECT_EQ(ring_tail(ch), ring_head(ch));
+}
+
+TEST_F(PushReceiveTest, ADroppedSlotIsNotTakenWithTheTailItWasReadFrom)
 {
   catch_up();
   for (uint32_t i = 0; i < kSubDepth; i++) publish_next();
-  EXPECT_EQ(ring_head(ch), kSubDepth);
-  EXPECT_FALSE(ring_ipc_pending(ch));
 
-  const int64_t overflow = publish_next();
-  EXPECT_EQ(ring_head(ch), kSubDepth);
-  EXPECT_TRUE(ring_ipc_pending(ch));
-  EXPECT_EQ(h.entry_rc(kChannelTopic, overflow, sub_id), 0);
+  // The subscriber reads the oldest slot, then the daemon drops it before
+  // the subscriber's swap: the swap must fail.
+  AgnocastPushRing & ring = ch.shm->push;
+  uint64_t seen = __atomic_load_n(&ring.tail, __ATOMIC_ACQUIRE);
+  publish_next();
+  EXPECT_FALSE(__atomic_compare_exchange_n(
+    &ring.tail, &seen, seen + 1, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE));
+  EXPECT_EQ(seen, 1U);
+}
 
-  // Nothing is pushed while the request is pending, even with room again.
-  for (uint32_t i = 0; i < kSubDepth; i++) consume(ch);
-  const int64_t behind = publish_next();
-  EXPECT_EQ(ring_head(ch), kSubDepth);
+TEST_F(PushReceiveTest, DroppingUsesTheDaemonsOwnRecordOfTheSlot)
+{
+  catch_up();
+  std::vector<int64_t> ids;
+  for (uint32_t i = 0; i < kSubDepth; i++) ids.push_back(publish_next());
 
-  // The publisher keeps only its last message, and nothing referenced the
-  // overflow one, so the request returns just the newest.
-  EXPECT_EQ(h.entry_rc(kChannelTopic, overflow, sub_id), -1);
+  // A subscriber that overwrites a slot cannot redirect the drop to another
+  // entry's reference.
+  __atomic_store_n(&ch.shm->push.slots[0].entry_id, ids[5], __ATOMIC_RELAXED);
+  publish_next();
+  EXPECT_EQ(h.entry_rc(kChannelTopic, ids[0], sub_id), 0);
+  EXPECT_EQ(h.entry_rc(kChannelTopic, ids[5], sub_id), 1);
+}
+
+TEST_F(PushReceiveTest, DepthBeyondTheRingSendsTheSubscriberBackToTheRequest)
+{
+  // Too deep for the ring to hold its window plus one receive: not windowed.
+  constexpr uint32_t kWideDepth = AGNOCAST_PUSH_RING_SLOTS - AGNOCAST_PROTO_MAX_RECEIVE_NUM + 1;
+  int32_t wide_sub = -1;
+  ASSERT_EQ(
+    h.add_subscriber(kChannelTopic, kChannelNode, kChannelSubPid, kWideDepth, &wide_sub), 0);
+  TestChannel wide;
+  ASSERT_EQ(attach_channel(h, kChannelSubPid, wide_sub, wide.dup_fd()), 0);
   ReceiveMsgResponse resp{};
-  ASSERT_EQ(h.receive(kChannelTopic, sub_id, &resp, kChannelSubPid), 0);
-  ASSERT_EQ(resp.entry_num, 1U);
-  EXPECT_EQ(resp.entry_ids[0], behind);
-  EXPECT_FALSE(ring_ipc_pending(ch));
+  ASSERT_EQ(h.receive(kChannelTopic, wide_sub, &resp, kChannelSubPid), 0);
+  ASSERT_FALSE(ring_ipc_pending(wide));
+
+  for (uint32_t i = 0; i < kWideDepth; i++) publish_next();
+  EXPECT_EQ(ring_head(wide), kWideDepth);
+  EXPECT_FALSE(ring_ipc_pending(wide));
 
   publish_next();
-  EXPECT_EQ(ring_head(ch), kSubDepth + 1);
+  EXPECT_EQ(ring_head(wide), kWideDepth);
+  EXPECT_EQ(ring_tail(wide), 0U);
+  EXPECT_TRUE(ring_ipc_pending(wide));
 }
 
 TEST_F(PushReceiveTest, NewPublisherIsMappedThroughTheRequest)

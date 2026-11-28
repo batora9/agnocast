@@ -100,6 +100,11 @@ struct SubscriberChannel
   uint64_t push_head = 0;
   bool ipc_pending = true;
 
+  // The entry id the daemon put in each push slot. Dropping a slot clears the
+  // reference of the id recorded here, not of whatever the slot now holds,
+  // which the subscriber could have overwritten.
+  int64_t pushed_ids[AGNOCAST_PUSH_RING_SLOTS] = {};
+
   // The daemon's own copy of release.tail, for the same reason.
   uint64_t release_tail = 0;
 

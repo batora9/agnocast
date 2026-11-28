@@ -590,24 +590,39 @@ bool take_pushed_locked(SubscriberState & sub, union ioctl_receive_msg_args * ar
 {
   if (!sub.channel) return false;
   AgnocastPushRing & ring = sub.channel->shm->push;
-  // ipc_pending first: once it reads set, every push made before it is
-  // visible, so an empty ring then means the rest is behind the request.
-  const bool ipc_pending = __atomic_load_n(&ring.ipc_pending, __ATOMIC_ACQUIRE) != 0;
-  const uint64_t head = __atomic_load_n(&ring.head, __ATOMIC_ACQUIRE);
-  uint64_t tail = __atomic_load_n(&ring.tail, __ATOMIC_RELAXED);
-  if (head == tail && ipc_pending) return false;
 
+  // The daemon drops the oldest unread slots by moving tail itself, so the
+  // slots read here are ours only if the swap below still finds the tail they
+  // were read from; otherwise they may have been dropped (and their messages
+  // freed), and the read starts over from the new tail.
+  //
+  // tail first: the daemon moves it only up to a head it has already
+  // published, so the head loaded after it is never behind it. Then
+  // ipc_pending before head: once it reads set, every push made before it is
+  // visible, so an empty ring then means the rest is behind the request.
   int64_t entry_ids[MAX_RECEIVE_NUM];
   uint64_t entry_addrs[MAX_RECEIVE_NUM];
   int32_t publisher_ids[MAX_RECEIVE_NUM];
   uint16_t entry_num = 0;
-  for (; tail != head && entry_num < MAX_RECEIVE_NUM; tail++, entry_num++) {
-    const AgnocastPushSlot & slot = ring.slots[tail % AGNOCAST_PUSH_RING_SLOTS];
-    entry_ids[entry_num] = __atomic_load_n(&slot.entry_id, __ATOMIC_RELAXED);
-    entry_addrs[entry_num] = __atomic_load_n(&slot.entry_addr, __ATOMIC_RELAXED);
-    publisher_ids[entry_num] = __atomic_load_n(&slot.publisher_id, __ATOMIC_RELAXED);
-  }
-  __atomic_store_n(&ring.tail, tail, __ATOMIC_RELEASE);
+  bool ipc_pending = false;
+  uint64_t head = 0;
+  uint64_t tail = __atomic_load_n(&ring.tail, __ATOMIC_ACQUIRE);
+  uint64_t next = tail;
+  do {
+    ipc_pending = __atomic_load_n(&ring.ipc_pending, __ATOMIC_ACQUIRE) != 0;
+    head = __atomic_load_n(&ring.head, __ATOMIC_ACQUIRE);
+    if (head - tail > AGNOCAST_PUSH_RING_SLOTS) return false;
+    if (head == tail && ipc_pending) return false;
+    entry_num = 0;
+    for (next = tail; next != head && entry_num < MAX_RECEIVE_NUM; next++, entry_num++) {
+      const AgnocastPushSlot & slot = ring.slots[next % AGNOCAST_PUSH_RING_SLOTS];
+      entry_ids[entry_num] = __atomic_load_n(&slot.entry_id, __ATOMIC_RELAXED);
+      entry_addrs[entry_num] = __atomic_load_n(&slot.entry_addr, __ATOMIC_RELAXED);
+      publisher_ids[entry_num] = __atomic_load_n(&slot.publisher_id, __ATOMIC_RELAXED);
+    }
+  } while (!__atomic_compare_exchange_n(
+    &ring.tail, &tail, next, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE));
+  tail = next;
 
   args->ret_entry_num = entry_num;
   args->ret_call_again = (tail != head) || ipc_pending;
