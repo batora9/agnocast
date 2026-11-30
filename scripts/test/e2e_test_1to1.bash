@@ -308,6 +308,49 @@ WORKER_EOF
     exec 3>&-
     rm -f "$COMMANDS_FILE" "$WORKER_SCRIPT" "$SLOT_FIFO"
 
+    # Temporary: print pub-complete -> sub-receive delays from launch_test logs
+    # (for sizing NO_RECEIVE_GRACE_SEC). Safe to remove after measurement.
+    echo "====== PUB->SUB COMPLETION DELAYS (ROS log timestamps) ======"
+    python3 - "$LOG_DIR" <<'PY'
+import re, sys, statistics
+from pathlib import Path
+log_dir = Path(sys.argv[1])
+pat = re.compile(
+    r"\[INFO\] \[(\d+\.\d+)\] \[([^\]]+)\]: All messages (published|received)"
+)
+delays = []
+no_recv = 0
+for path in sorted(log_dir.glob("*.log")):
+    pubs, recvs = [], []
+    for m in pat.finditer(path.read_text(errors="replace")):
+        ts, node, kind = float(m.group(1)), m.group(2), m.group(3)
+        (pubs if kind == "published" else recvs).append((ts, node))
+    if not pubs:
+        continue
+    pub_ts = max(t for t, _ in pubs)
+    if not recvs:
+        no_recv += 1
+        print(f"NO_RECV {path.name} (incompatible or missing receive)")
+        continue
+    for ts, node in recvs:
+        d = ts - pub_ts
+        delays.append(d)
+        print(f"DELAY_SEC={d:.6f} case={path.name} sub={node}")
+pos = sorted(d for d in delays if d >= 0)
+neg = sorted(d for d in delays if d < 0)
+print(f"SUMMARY all_n={len(delays)} pos_n={len(pos)} neg_n={len(neg)} no_recv={no_recv}")
+if pos:
+    def pct(xs, p):
+        return xs[min(len(xs) - 1, max(0, round((p / 100) * (len(xs) - 1))))]
+    print(
+        f"POS_DELAYS min={min(pos):.6f}s median={statistics.median(pos):.6f}s "
+        f"p95={pct(pos,95):.6f}s p99={pct(pos,99):.6f}s max={max(pos):.6f}s"
+    )
+if neg:
+    print(f"NEG_DELAYS (recv before pub-complete log) min={min(neg):.6f}s max={max(neg):.6f}s")
+PY
+    echo "=============================================================="
+
     # Summary
     if [ -s "$FAILED_TESTS_FILE" ]; then
         FAILURE_COUNT=$(wc -l < "$FAILED_TESTS_FILE")
