@@ -6,6 +6,7 @@
 
 #include <fcntl.h>
 #include <mqueue.h>
+#include <sched.h>
 #include <signal.h>
 #include <sys/mman.h>
 #include <sys/socket.h>
@@ -184,17 +185,124 @@ thread_local std::vector<int> t_notify_fds;
 // kernel module signals each subscriber's eventfd_ctx; the daemon holds the
 // descriptors themselves (received over SCM_RIGHTS at registration) and writes
 // to them, which is the same wakeup with one write(2) per subscriber.
-void notify_subscribers(const std::vector<int> & notify_fds)
+void write_eventfds(const int * fds, size_t begin, size_t end)
 {
   const uint64_t one = 1;
-  for (const int efd : notify_fds) {
+  for (size_t i = begin; i < end; i++) {
     // An eventfd counter saturates at UINT64_MAX-1 and only then returns EAGAIN,
     // which means the subscriber has not drained an earlier notification yet —
     // it is already awake, so there is nothing to report.
-    if (write(efd, &one, sizeof(one)) == -1 && errno != EAGAIN) {
-      fprintf(stderr, "agnocast_daemon: eventfd write failed (fd=%d): %s\n", efd, strerror(errno));
+    if (write(fds[i], &one, sizeof(one)) == -1 && errno != EAGAIN) {
+      fprintf(
+        stderr, "agnocast_daemon: eventfd write failed (fd=%d): %s\n", fds[i], strerror(errno));
     }
   }
+}
+
+int env_int(const char * name, int fallback)
+{
+  const char * v = std::getenv(name);
+  if (v == nullptr || v[0] == '\0') return fallback;
+  const long n = std::strtol(v, nullptr, 10);
+  return n >= 0 ? static_cast<int>(n) : fallback;
+}
+
+void cpu_relax()
+{
+#if defined(__x86_64__) || defined(__i386__)
+  __builtin_ia32_pause();
+#else
+  std::atomic_signal_fence(std::memory_order_seq_cst);
+#endif
+}
+
+// Splits one publish's eventfd writes between the publishing handler and a few
+// helper threads (AGNOCAST_DAEMON_NOTIFY_THREADS). A write costs the kernel's
+// wakeup of that subscriber, which no user-space change makes cheaper; sharing
+// the writes shortens the notify loop instead. Waking the helpers costs one
+// wakeup each, so only fan-outs of AGNOCAST_DAEMON_NOTIFY_MIN or more use them.
+// One publish uses the pool at a time; a publish that finds it busy writes its
+// own descriptors. The caller waits until every write is done, so the
+// descriptors stay open (it holds the global lock shared meanwhile).
+class NotifyPool
+{
+public:
+  explicit NotifyPool(size_t workers) : workers_(workers)
+  {
+    // Started from a handler, so the helpers inherit its scheduling policy.
+    for (size_t i = 0; i < workers_; i++) std::thread([this, i] { run(i); }).detach();
+  }
+
+  bool notify(const std::vector<int> & fds)
+  {
+    std::unique_lock<std::mutex> busy(busy_mtx_, std::try_to_lock);
+    if (!busy.owns_lock()) return false;
+    const size_t chunk = (fds.size() + workers_) / (workers_ + 1);
+    {
+      std::lock_guard<std::mutex> lock(mtx_);
+      fds_ = fds.data();
+      n_ = fds.size();
+      chunk_ = chunk;
+      remaining_.store(workers_, std::memory_order_relaxed);
+      ++gen_;
+    }
+    cv_.notify_all();
+    write_eventfds(fds.data(), 0, std::min(chunk, fds.size()));
+    for (uint32_t spins = 0; remaining_.load(std::memory_order_acquire) != 0; spins++) {
+      if (spins < 4096) {
+        cpu_relax();
+      } else {
+        sched_yield();
+      }
+    }
+    return true;
+  }
+
+private:
+  void run(size_t idx)
+  {
+    uint64_t seen = 0;
+    while (true) {
+      const int * fds = nullptr;
+      size_t n = 0;
+      size_t chunk = 0;
+      {
+        std::unique_lock<std::mutex> lock(mtx_);
+        cv_.wait(lock, [&] { return gen_ != seen; });
+        seen = gen_;
+        fds = fds_;
+        n = n_;
+        chunk = chunk_;
+      }
+      const size_t begin = (idx + 1) * chunk;
+      const size_t end = std::min(n, begin + chunk);
+      if (begin < end) write_eventfds(fds, begin, end);
+      remaining_.fetch_sub(1, std::memory_order_release);
+    }
+  }
+
+  const size_t workers_;
+  std::mutex busy_mtx_;
+  std::mutex mtx_;
+  std::condition_variable cv_;
+  uint64_t gen_ = 0;
+  const int * fds_ = nullptr;
+  size_t n_ = 0;
+  size_t chunk_ = 0;
+  std::atomic<size_t> remaining_{0};
+};
+
+void notify_subscribers(const std::vector<int> & notify_fds)
+{
+  static const size_t min_fanout =
+    static_cast<size_t>(std::max(2, env_int("AGNOCAST_DAEMON_NOTIFY_MIN", 8)));
+  // Never freed: the helpers run for the daemon's lifetime.
+  static NotifyPool * const pool = [] {
+    const int n = env_int("AGNOCAST_DAEMON_NOTIFY_THREADS", 0);
+    return n > 0 ? new NotifyPool(static_cast<size_t>(n)) : nullptr;
+  }();
+  if (pool != nullptr && notify_fds.size() >= min_fanout && pool->notify(notify_fds)) return;
+  write_eventfds(notify_fds.data(), 0, notify_fds.size());
 }
 
 // Unix seqpacket messages are capped by net.core.wmem_max (~208 KiB here). The
@@ -515,10 +623,33 @@ bool drop_oldest_pushed(
   }
 }
 
+// The entry the publish being served has just added, and the newest entry the
+// topic had before it. A subscriber whose receive position is at or past
+// prev_newest is due exactly that entry: it is the newest, inside every
+// keep-last window, and its publisher is the live caller. Pushing it then needs
+// none of receive_msg_core's per-subscriber lookups.
+struct FreshEntry
+{
+  EntryNode * en;
+  int64_t prev_newest;
+};
+
+bool fast_push_enabled()
+{
+  static const bool enabled = [] {
+    const char * v = std::getenv("AGNOCAST_DAEMON_FAST_PUSH");
+    return v == nullptr || std::strcmp(v, "0") != 0;
+  }();
+  return enabled;
+}
+
 // Runs the subscriber's receive at publish time and leaves the result in its
 // channel's push ring (see AgnocastPushRing). The caller holds the topic lock
-// exclusively and writes the subscriber's eventfd afterwards.
-void push_receive(TopicWrapper * wrapper, SubscriberInfo & sub, MetadataStore & store)
+// exclusively and writes the subscriber's eventfd afterwards. fresh is null
+// unless the publish added an entry (see FreshEntry).
+void push_receive(
+  TopicWrapper * wrapper, SubscriberInfo & sub, MetadataStore & store,
+  const FreshEntry * fresh = nullptr)
 {
   SubscriberChannel * channel = sub.channel.get();
   if (channel == nullptr) return;
@@ -548,7 +679,24 @@ void push_receive(TopicWrapper * wrapper, SubscriberInfo & sub, MetadataStore & 
   }
 
   thread_local ReceiveMsgResponse resp;
-  if (receive_msg_core(wrapper, &sub, sub.id, &resp, store) < 0) {
+  if (
+    fresh != nullptr && fast_push_enabled() && sub.qos_depth > 0 &&
+    sub.latest_received_entry_id >= fresh->prev_newest) {
+    EntryNode & en = *fresh->en;
+    resp.entry_num = 0;
+    resp.call_again = false;
+    if (add_subscriber_reference(en, sub.id) < 0) {
+      set_ipc_pending(*channel, true);
+      return;
+    }
+    PERSIST(ref(*wrapper, en, sub.id, true));
+    resp.entry_ids[0] = en.entry_id;
+    resp.entry_addrs[0] = en.msg_virtual_address;
+    resp.publisher_ids[0] = en.publisher_id;
+    resp.entry_num = 1;
+    sub.latest_received_entry_id = en.entry_id;
+    PERSIST(sub_cursor(*wrapper, sub));
+  } else if (receive_msg_core(wrapper, &sub, sub.id, &resp, store) < 0) {
     // Nothing was delivered, so give back the references it did take.
     for (uint16_t i = 0; i < resp.entry_num; i++) {
       EntryNode * en = find_message_entry(wrapper->topic, resp.entry_ids[i]);
@@ -1058,6 +1206,8 @@ void CommandHandlers::handle_publish_msg(int fd, pid_t pid, const void * payload
   // A publish repeated after a daemon restart: the predecessor may have
   // committed it, and a subscriber that got it reported the entry.
   EntryNode * repeated = nullptr;
+  int64_t prev_newest = -1;
+  int64_t fresh_id = -1;
   if (!pub_info->pending_addrs.empty() && pub_info->pending_addrs.erase(req->msg_virtual_address)) {
     for (auto & [eid, en] : wrapper->topic.entries) {
       (void)eid;
@@ -1075,7 +1225,9 @@ void CommandHandlers::handle_publish_msg(int fd, pid_t pid, const void * payload
     std::lock_guard<std::mutex> rlock(recovery_mtx_);
     recovery_.status.dedup_publish_num++;
   } else {
+    prev_newest = wrapper->topic.entries.empty() ? -1 : wrapper->topic.entries.rbegin()->first;
     const int64_t entry_id = wrapper->topic.current_entry_id++;
+    fresh_id = entry_id;
     auto [it, inserted] = wrapper->topic.entries.try_emplace(entry_id);
     if (!inserted) {
       send_response(fd, EEXIST);
@@ -1105,6 +1257,11 @@ void CommandHandlers::handle_publish_msg(int fd, pid_t pid, const void * payload
     return;
   }
 
+  // Looked up again: releasing to meet a depth of 0 may have erased it.
+  FreshEntry fresh{nullptr, prev_newest};
+  if (fresh_id >= 0) fresh.en = find_message_entry(wrapper->topic, fresh_id);
+  const FreshEntry * fresh_ptr = fresh.en != nullptr ? &fresh : nullptr;
+
   uint32_t subscriber_num = 0;
   t_notify_fds.clear();
   for (auto & [id, sub] : wrapper->topic.sub_info_map) {
@@ -1112,7 +1269,7 @@ void CommandHandlers::handle_publish_msg(int fd, pid_t pid, const void * payload
     if (sub.is_take_sub) continue;
     if (sub.ignore_local_publications && (sub.pid == pub_info->pid)) continue;
     resp.subscriber_ids[subscriber_num++] = sub.id;
-    push_receive(wrapper, sub, store_);
+    push_receive(wrapper, sub, store_, fresh_ptr);
     // A subscriber registered before the eventfd handshake has no descriptor;
     // it polls instead of being woken, so there is nothing to signal.
     if (sub.notify_eventfd >= 0) t_notify_fds.push_back(sub.notify_eventfd);
