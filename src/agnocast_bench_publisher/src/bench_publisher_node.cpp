@@ -1,6 +1,11 @@
 // SPDX-License-Identifier: Apache-2.0
 //
-// Benchmark publisher: one topic per process.
+// Benchmark publisher: one topic per process, or with num_threads > 0 that
+// many publisher threads in one process, each on its own topic
+// (topic_index, topic_index + 1, ...). The threads wake on a shared period
+// grid, as timers of one period created together do, so their publishes
+// overlap: this is what exercises requests of several threads of one process
+// to the daemon at once.
 //
 // Each timer tick borrows a loaned message, stamps it, publishes it, and records
 // both the publish latency and the backend IPC round trip
@@ -18,6 +23,7 @@
 #include "agnocast/agnocast_bench_timing.hpp"
 #include "agnocast_sample_interfaces/msg/static_size_array.hpp"
 
+#include <pthread.h>
 #include <sched.h>
 
 #include <atomic>
@@ -95,6 +101,22 @@ class BenchPublisher : public agnocast::Node
   std::string output_dir_;
   std::string sync_dir_;
 
+  int num_threads_ = 0;
+  int high_priority_thread_ = -1;
+  int high_priority_ = 0;
+  struct Worker
+  {
+    int topic_index;
+    agnocast::Publisher<MessageT>::SharedPtr pub;
+    std::vector<Sample> samples;
+    int64_t seq = 0;
+    int64_t total_published = 0;
+    int64_t measured_published = 0;
+  };
+  std::vector<std::unique_ptr<Worker>> workers_;
+  std::vector<std::thread> threads_;
+  std::atomic<bool> stop_threads_{false};
+
   std::atomic<bool> warmup_done_{false};
   std::atomic<bool> measurement_done_{false};
   std::atomic<bool> dumped_{false};
@@ -112,15 +134,31 @@ public:
     qos_depth_ = this->declare_parameter<int>("qos_depth", 10);
     output_dir_ = this->declare_parameter<std::string>("output_dir", "/tmp/bench_results");
     sync_dir_ = this->declare_parameter<std::string>("sync_dir", "");
+    num_threads_ = this->declare_parameter<int>("num_threads", 0);
+    high_priority_thread_ = this->declare_parameter<int>("high_priority_thread", -1);
+    high_priority_ = this->declare_parameter<int>("high_priority", 0);
 
-    samples_.reserve(static_cast<size_t>(rate_hz_ * (duration_sec_ + warmup_sec_)) + 1024);
-
+    const size_t expected_samples =
+      static_cast<size_t>(rate_hz_ * (duration_sec_ + warmup_sec_)) + 1024;
     const std::string topic_name = topic_prefix_ + "_" + std::to_string(topic_index_);
-    pub_ = this->create_publisher<MessageT>(
-      topic_name, rclcpp::QoS(rclcpp::KeepLast(static_cast<size_t>(qos_depth_))));
+    if (num_threads_ > 0) {
+      for (int i = 0; i < num_threads_; i++) {
+        auto w = std::make_unique<Worker>();
+        w->topic_index = topic_index_ + i;
+        w->pub = this->create_publisher<MessageT>(
+          topic_prefix_ + "_" + std::to_string(w->topic_index),
+          rclcpp::QoS(rclcpp::KeepLast(static_cast<size_t>(qos_depth_))));
+        w->samples.reserve(expected_samples);
+        workers_.push_back(std::move(w));
+      }
+    } else {
+      samples_.reserve(expected_samples);
+      pub_ = this->create_publisher<MessageT>(
+        topic_name, rclcpp::QoS(rclcpp::KeepLast(static_cast<size_t>(qos_depth_))));
 
-    const auto period = std::chrono::nanoseconds(static_cast<int64_t>(1e9 / rate_hz_));
-    publish_timer_ = this->create_wall_timer(period, [this]() { publish_once(); });
+      const auto period = std::chrono::nanoseconds(static_cast<int64_t>(1e9 / rate_hz_));
+      publish_timer_ = this->create_wall_timer(period, [this]() { publish_once(); });
+    }
 
     start_ns_ = now_ns();
     control_timer_ = this->create_wall_timer(100ms, [this]() { tick_control(); });
@@ -132,6 +170,39 @@ public:
   }
 
   void reset_start_time() { start_ns_ = now_ns(); }
+
+  // num_threads > 0: start the publisher threads (after the barrier and the
+  // RT promotion, which they inherit). Thread high_priority_thread runs at
+  // SCHED_FIFO high_priority instead.
+  void start_threads()
+  {
+    const int64_t period_ns = static_cast<int64_t>(1e9 / rate_hz_);
+    // A common grid a little ahead, so every thread is waiting before the
+    // first tick.
+    const int64_t first_tick = (now_ns() / period_ns + 10) * period_ns;
+    for (size_t i = 0; i < workers_.size(); i++) {
+      threads_.emplace_back([this, i, period_ns, first_tick] {
+        if (static_cast<int>(i) == high_priority_thread_ && high_priority_ > 0) {
+          sched_param param{};
+          param.sched_priority = high_priority_;
+          const int err = pthread_setschedparam(pthread_self(), SCHED_FIFO, &param);
+          if (err != 0) {
+            std::fprintf(
+              stderr, "WARNING: pthread_setschedparam(SCHED_FIFO, %d) failed: %s\n", high_priority_,
+              std::strerror(err));
+          }
+        }
+        thread_main(*workers_[i], period_ns, first_tick);
+      });
+    }
+  }
+
+  void join_threads()
+  {
+    stop_threads_.store(true);
+    for (auto & t : threads_) t.join();
+    threads_.clear();
+  }
   const std::string & sync_dir() const { return sync_dir_; }
   int topic_index() const { return topic_index_; }
 
@@ -146,6 +217,44 @@ public:
   }
 
 private:
+  void thread_main(Worker & w, int64_t period_ns, int64_t first_tick)
+  {
+    for (int64_t tick = first_tick; !stop_threads_.load(std::memory_order_relaxed);
+         tick += period_ns) {
+      timespec ts{};
+      ts.tv_sec = static_cast<time_t>(tick / 1'000'000'000LL);
+      ts.tv_nsec = static_cast<long>(tick % 1'000'000'000LL);
+      while (clock_nanosleep(CLOCK_MONOTONIC, TIMER_ABSTIME, &ts, nullptr) == EINTR) {
+      }
+      if (stop_threads_.load(std::memory_order_relaxed)) break;
+
+      const int64_t timestamp = now_ns();
+      const int64_t t0 = timestamp;
+      auto message = w.pub->borrow_loaned_message();
+      message->id = w.seq;
+      message->timestamp = timestamp;
+      w.pub->publish(std::move(message));
+      const int64_t t1 = now_ns();
+
+      const int64_t notify_end = agnocast::get_last_publish_notify_end_ns();
+      const int64_t publish_end = (notify_end > 0) ? notify_end : t1;
+      const int64_t ipc_ns = agnocast::get_last_publish_ipc_ns();
+      const agnocast::IpcBreakdown & breakdown = agnocast::get_last_publish_ipc_breakdown();
+
+      w.total_published++;
+      if (
+        warmup_done_.load(std::memory_order_relaxed) &&
+        !measurement_done_.load(std::memory_order_relaxed)) {
+        w.samples.push_back(Sample{w.seq, publish_end - t0, ipc_ns, timestamp, breakdown});
+        w.measured_published++;
+      }
+      w.seq++;
+      // A tick missed while publishing is skipped, as a timer would.
+      const int64_t now = now_ns();
+      if (now > tick + period_ns) tick += ((now - tick) / period_ns) * period_ns;
+    }
+  }
+
   void publish_once()
   {
     const int64_t timestamp = now_ns();
@@ -195,16 +304,31 @@ private:
 
   void write_results() const
   {
+    if (!workers_.empty()) {
+      for (const auto & w : workers_) {
+        write_samples(w->topic_index, w->samples);
+        std::ofstream meta(
+          output_dir_ + "/publisher_" + std::to_string(w->topic_index) + "_meta.csv");
+        meta << "topic_idx,total_published,measured_published\n";
+        meta << w->topic_index << "," << w->total_published << "," << w->measured_published << "\n";
+      }
+      return;
+    }
+    write_samples(topic_index_, samples_);
+  }
+
+  void write_samples(int topic_index, const std::vector<Sample> & samples) const
+  {
     const std::string path =
-      output_dir_ + "/publisher_" + std::to_string(topic_index_) + "_latencies.csv";
+      output_dir_ + "/publisher_" + std::to_string(topic_index) + "_latencies.csv";
     std::ofstream ofs(path);
     // The ipc_* columns decompose publish_ipc_ns; they are all zero under the
     // kernel-module backend, which has no separate servicing entity to attribute.
     ofs << "topic_idx,seq,publish_latency_ns,publish_ipc_ns,timestamp_ns,"
         << "ipc_total_ns,ipc_req_ns,ipc_send_syscall_ns,ipc_up_ns,ipc_lock_ns,"
         << "ipc_work_ns,ipc_notify_ns,ipc_down_ns,ipc_post_ns,ipc_daemon_stamped\n";
-    for (const Sample & s : samples_) {
-      ofs << topic_index_ << "," << s.seq << "," << s.publish_latency_ns << "," << s.publish_ipc_ns
+    for (const Sample & s : samples) {
+      ofs << topic_index << "," << s.seq << "," << s.publish_latency_ns << "," << s.publish_ipc_ns
           << "," << s.timestamp_ns << "," << s.ipc.total_ns << "," << s.ipc.req_ns << ","
           << s.ipc.send_syscall_ns << "," << s.ipc.up_ns << "," << s.ipc.lock_ns << ","
           << s.ipc.work_ns << "," << s.ipc.notify_ns << "," << s.ipc.down_ns << "," << s.ipc.post_ns
@@ -214,6 +338,7 @@ private:
 
   void write_meta() const
   {
+    if (!workers_.empty()) return;  // written per thread by write_results
     const std::string path =
       output_dir_ + "/publisher_" + std::to_string(topic_index_) + "_meta.csv";
     std::ofstream ofs(path);
@@ -288,7 +413,9 @@ int main(int argc, char ** argv)
   promote_to_rt_if_requested();
   pin_cpu_if_requested();
 
+  node->start_threads();
   g_executor->spin();
+  node->join_threads();
   node->dump_results();
   return 0;
 }

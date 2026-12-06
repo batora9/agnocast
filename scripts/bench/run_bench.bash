@@ -7,7 +7,8 @@ set -euo pipefail
 #     --num-topics 10 --num-subscribers 4 --rate-hz 100 \
 #     --duration 10 --warmup 2 --iterations 5 --output-dir results/foo
 #
-# Launches one publisher process per topic and one subscriber process per
+# Launches one publisher process per topic (or, with --pub-threads, one process
+# whose threads publish every topic) and one subscriber process per
 # (topic, subscriber) pair, releases them all from a file barrier so that every
 # process starts measuring at the same instant, and writes per-process CSVs plus
 # a per-iteration summary under <output-dir>/iter_<n>/.
@@ -31,6 +32,13 @@ PUB_KEEP_ALIVE=3
 # 0 = M0 (daemon stays SCHED_OTHER). N > 0 launches the daemon with
 # `chrt -f N` so worker threads inherit SCHED_FIFO N (M1).
 DAEMON_RT_PRIORITY=0
+# --pub-threads: one publisher process, one thread per topic, ticking together.
+PUB_THREADS=false
+PUB_HIGH_PRIO_THREAD=-1
+PUB_HIGH_PRIO=0
+# Extra environment for every client (sudo drops the caller's), e.g.
+# "AGNOCAST_DAEMON_CONN_PER_THREAD=1".
+CLIENT_ENV=""
 
 while [[ $# -gt 0 ]]; do
   case "$1" in
@@ -46,6 +54,10 @@ while [[ $# -gt 0 ]]; do
   --topic-prefix) TOPIC_PREFIX="$2"; shift 2 ;;
   --daemon-rt-priority) DAEMON_RT_PRIORITY="$2"; shift 2 ;;
   --no-rt) USE_RT=false; shift ;;
+  --pub-threads) PUB_THREADS=true; shift ;;
+  --pub-high-prio-thread) PUB_HIGH_PRIO_THREAD="$2"; shift 2 ;;
+  --pub-high-prio) PUB_HIGH_PRIO="$2"; shift 2 ;;
+  --client-env) CLIENT_ENV="$2"; shift 2 ;;
   -h | --help) sed -n '3,14p' "${BASH_SOURCE[0]}"; exit 0 ;;
   *) die "unknown option: $1" ;;
   esac
@@ -146,6 +158,8 @@ echo "  Duration:    ${WARMUP}s warmup + ${DURATION}s measurement + ${PUB_KEEP_A
 echo "  Iterations:  ${ITERATIONS}"
 echo "  QoS depth:   ${QOS_DEPTH}"
 echo "  RT sched:    ${USE_RT}"
+echo "  Publishers:  $([[ "${PUB_THREADS}" == "true" ]] && echo "1 process, ${NUM_TOPICS} threads" || echo "1 process per topic")"
+[[ -n "${CLIENT_ENV}" ]] && echo "  Client env:  ${CLIENT_ENV}"
 if [[ "${DAEMON_RT_PRIORITY}" -gt 0 ]]; then
   echo "  Daemon RT:   SCHED_FIFO ${DAEMON_RT_PRIORITY}"
 else
@@ -214,13 +228,20 @@ for iter in $(seq 0 $((ITERATIONS - 1))); do
   # Logs go to per-process files: thousands of processes writing to one PTY
   # would block on a full terminal buffer and stall RT threads.
   PUB_PIDS=()
-  for topic_idx in $(seq 0 $((NUM_TOPICS - 1))); do
+  PUB_PROCS=${NUM_TOPICS}
+  PUB_EXTRA=()
+  if [[ "${PUB_THREADS}" == "true" ]]; then
+    PUB_PROCS=1
+    PUB_EXTRA=(-p num_threads:="${NUM_TOPICS}" -p high_priority_thread:="${PUB_HIGH_PRIO_THREAD}"
+      -p high_priority:="${PUB_HIGH_PRIO}")
+  fi
+  for topic_idx in $(seq 0 $((PUB_PROCS - 1))); do
     # shellcheck disable=SC2086
     ${RT_PREFIX} env LD_LIBRARY_PATH="${BENCH_LD_LIBRARY_PATH}" LD_PRELOAD="${HEAPHOOK_LIB}" AGNOCAST_BRIDGE_MODE=off \
-      AGNOCAST_NO_DISCOVERY_AGENT=1 ${RT_ENV} \
+      AGNOCAST_NO_DISCOVERY_AGENT=1 ${RT_ENV} ${CLIENT_ENV} \
       "${PUB_BIN}" --ros-args \
       -p topic_prefix:="${TOPIC_PREFIX}" \
-      -p topic_index:="${topic_idx}" \
+      -p topic_index:="${topic_idx}" "${PUB_EXTRA[@]}" \
       -p rate_hz:="${RATE_HZ}.0" \
       -p duration_sec:="${DURATION}.0" \
       -p warmup_sec:="${WARMUP}.0" \
@@ -232,14 +253,14 @@ for iter in $(seq 0 $((ITERATIONS - 1))); do
     PUB_PIDS+=($!)
   done
 
-  echo "  Waiting for ${NUM_TOPICS} publishers..."
+  echo "  Waiting for ${PUB_PROCS} publisher processes..."
   for _ in $(seq 1 6000); do
-    [[ "$(find "${SYNC_DIR}" -name 'pub_*.ready' | wc -l)" -ge "${NUM_TOPICS}" ]] && break
+    [[ "$(find "${SYNC_DIR}" -name 'pub_*.ready' | wc -l)" -ge "${PUB_PROCS}" ]] && break
     sleep 0.05
   done
   ready=$(find "${SYNC_DIR}" -name 'pub_*.ready' | wc -l)
-  [[ "${ready}" -ge "${NUM_TOPICS}" ]] ||
-    die "only ${ready}/${NUM_TOPICS} publishers became ready (see ${LOG_DIR})"
+  [[ "${ready}" -ge "${PUB_PROCS}" ]] ||
+    die "only ${ready}/${PUB_PROCS} publishers became ready (see ${LOG_DIR})"
 
   # Subscribers start only after every publisher has registered its topic.
   SUB_PIDS=()
@@ -247,7 +268,7 @@ for iter in $(seq 0 $((ITERATIONS - 1))); do
     for topic_idx in $(seq 0 $((NUM_TOPICS - 1))); do
       # shellcheck disable=SC2086
       ${RT_PREFIX} env LD_LIBRARY_PATH="${BENCH_LD_LIBRARY_PATH}" LD_PRELOAD="${HEAPHOOK_LIB}" AGNOCAST_BRIDGE_MODE=off \
-      AGNOCAST_NO_DISCOVERY_AGENT=1 ${RT_ENV} \
+      AGNOCAST_NO_DISCOVERY_AGENT=1 ${RT_ENV} ${CLIENT_ENV} \
         "${SUB_BIN}" --ros-args \
         -p topic_prefix:="${TOPIC_PREFIX}" \
         -p topic_index:="${topic_idx}" \

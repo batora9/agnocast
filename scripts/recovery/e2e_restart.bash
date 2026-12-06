@@ -6,6 +6,9 @@ OUT=${1:?out dir}
 KILL_AT=${KILL_AT:-4}
 OUTAGE=${OUTAGE:-0.5}
 DURATION=${DURATION:-10}
+# PUB_THREADS=<n>: one publisher process with n threads on topics 0..n-1,
+# two subscribers each (check_seqs.py checks every topic).
+PUB_THREADS=${PUB_THREADS:-0}
 rm -rf "$OUT"; mkdir -p "$OUT/sync" "$OUT/res"
 export AGNOCAST_DAEMON_STATE_PATH="$OUT/state"
 DAEMON=${DAEMON:-$ROOT/agnocast_daemon/build/agnocast_daemon}
@@ -21,11 +24,18 @@ for _ in $(seq 50); do [[ -S /tmp/agnocast_daemon.sock ]] && break; sleep 0.1; d
 common=(-p topic_prefix:=/e2e -p topic_index:=0 -p rate_hz:=100.0 -p duration_sec:=${DURATION}.0
   -p warmup_sec:=1.0 -p keep_alive_sec:=2.0 -p qos_depth:=10 -p output_dir:="$OUT/res" -p sync_dir:="$OUT/sync")
 run() { exec env LD_PRELOAD="$HEAP" AGNOCAST_BRIDGE_MODE=off AGNOCAST_NO_DISCOVERY_AGENT=1 "$@"; }
-run "$PUB" --ros-args "${common[@]}" > "$OUT/pub.log" 2>&1 & P=$!
+run "$PUB" --ros-args "${common[@]}" -p num_threads:=$PUB_THREADS > "$OUT/pub.log" 2>&1 & P=$!
 for _ in $(seq 100); do ls "$OUT"/sync/pub_*.ready >/dev/null 2>&1 && break; sleep 0.1; done
-run "$SUB" --ros-args "${common[@]}" -p subscriber_index:=0 > "$OUT/sub0.log" 2>&1 & S0=$!
-run "$SUB" --ros-args "${common[@]}" -p subscriber_index:=1 > "$OUT/sub1.log" 2>&1 & S1=$!
-for _ in $(seq 100); do [[ $(ls "$OUT"/sync/sub_*.ready 2>/dev/null | wc -l) -ge 2 ]] && break; sleep 0.1; done
+SUBS=()
+NTOPIC=$(( PUB_THREADS > 0 ? PUB_THREADS : 1 ))
+for t in $(seq 0 $((NTOPIC - 1))); do
+  for i in 0 1; do
+    sub_common=("${common[@]}")
+    sub_common[3]=topic_index:=$t
+    run "$SUB" --ros-args "${sub_common[@]}" -p subscriber_index:=$i > "$OUT/sub${i}_t$t.log" 2>&1 & SUBS+=($!)
+  done
+done
+for _ in $(seq 100); do [[ $(ls "$OUT"/sync/sub_*.ready 2>/dev/null | wc -l) -ge $((2 * NTOPIC)) ]] && break; sleep 0.1; done
 touch "$OUT/sync/START"
 D2=$D1
 if [[ -n "${FAULT_POINT:-}" ]]; then
@@ -44,7 +54,7 @@ elif [[ "$KILL_AT" != none ]]; then
 fi
 touch "$OUT/events" "$OUT/daemon2.log"
 rc=0
-for p in $P $S0 $S1; do wait $p || { echo "client $p exited with $?" >> "$OUT/events"; rc=1; }; done
+for p in $P "${SUBS[@]}"; do wait $p || { echo "client $p exited with $?" >> "$OUT/events"; rc=1; }; done
 kill -TERM $D2; wait $D2 2>/dev/null
 cat "$OUT/events"; echo "--- daemon2"; cat "$OUT/daemon2.log"
 echo "--- client reconnects"; grep -h "reconnect\|restored\|failed\|ERROR" "$OUT"/pub.log "$OUT"/sub*.log | head -20
