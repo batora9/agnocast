@@ -8,6 +8,7 @@
 
 #include <fcntl.h>
 #include <poll.h>
+#include <pthread.h>
 #include <sys/mman.h>
 #include <sys/socket.h>
 #include <sys/un.h>
@@ -35,7 +36,36 @@
 namespace agnocast
 {
 
+// Guards agnocast_fd, the process's first connection: one request at a time
+// on it, since a reply carries no request id.
 static std::mutex socket_mtx;
+
+// Taken shared around every request and exclusively by a restore, so that a
+// restore finds each request either finished and recorded (on_success) or not
+// started. With agnocast_fd alone socket_mtx gives that; the per-thread
+// connections of AGNOCAST_DAEMON_CONN_PER_THREAD need this. Writers first, so
+// a steady stream of requests cannot hold a restore off. Readers never wait for
+// each other, so outside a restore it costs one uncontended atomic operation.
+// Lock order: conn_rwlock → socket_mtx → state_mtx.
+static pthread_rwlock_t conn_rwlock = PTHREAD_RWLOCK_WRITER_NONRECURSIVE_INITIALIZER_NP;
+
+namespace
+{
+struct SharedConnLock
+{
+  SharedConnLock() { pthread_rwlock_rdlock(&conn_rwlock); }
+  ~SharedConnLock() { pthread_rwlock_unlock(&conn_rwlock); }
+  SharedConnLock(const SharedConnLock &) = delete;
+  SharedConnLock & operator=(const SharedConnLock &) = delete;
+};
+struct ExclusiveConnLock
+{
+  ExclusiveConnLock() { pthread_rwlock_wrlock(&conn_rwlock); }
+  ~ExclusiveConnLock() { pthread_rwlock_unlock(&conn_rwlock); }
+  ExclusiveConnLock(const ExclusiveConnLock &) = delete;
+  ExclusiveConnLock & operator=(const ExclusiveConnLock &) = delete;
+};
+}  // namespace
 
 #ifdef AGNOCAST_BENCH_TIMING
 namespace
@@ -207,13 +237,13 @@ ssize_t recvmsg_dontwait(int fd, msghdr * msg)
 }
 
 // 0 on a complete datagram, -1 on error (errno set).
-int recv_response(msghdr * recv_msg)
+int recv_response(int fd, msghdr * recv_msg)
 {
   const RecvSpinConfig & cfg = recv_spin_config();
 
   // A zero-length read is the daemon closing the connection: every reply
   // carries at least its header.
-  ssize_t n = recvmsg_dontwait(agnocast_fd, recv_msg);
+  ssize_t n = recvmsg_dontwait(fd, recv_msg);
   if (n == 0) {
     errno = ECONNRESET;
     return -1;
@@ -240,7 +270,7 @@ int recv_response(msghdr * recv_msg)
     const int64_t start = monotonic_now_ns();
     while (monotonic_now_ns() - start < budget) {
       cpu_relax();
-      n = recvmsg_dontwait(agnocast_fd, recv_msg);
+      n = recvmsg_dontwait(fd, recv_msg);
       if (n == 0) {
         errno = ECONNRESET;
         return -1;
@@ -258,7 +288,7 @@ int recv_response(msghdr * recv_msg)
   }
 
   const int64_t block_begin = monotonic_now_ns();
-  n = recvmsg(agnocast_fd, recv_msg, 0);
+  n = recvmsg(fd, recv_msg, 0);
   if (n < 0) {
     return -1;
   }
@@ -297,10 +327,11 @@ bool is_transport_error(int err)
 // table, which a userspace daemon cannot do, so the descriptor itself has to
 // travel with the registration. The daemon gets its own copy.
 //
-// Caller holds socket_mtx. *transport_failed tells a broken connection (the
-// daemon is gone) apart from an error the daemon replied with.
+// fd is agnocast_fd (caller holds socket_mtx) or the calling thread's own
+// connection. *transport_failed tells a broken connection (the daemon is gone)
+// apart from an error the daemon replied with.
 static int daemon_call_locked(
-  uint32_t cmd, const void * req_payload, uint32_t req_size, void * resp_payload,
+  int fd, uint32_t cmd, const void * req_payload, uint32_t req_size, void * resp_payload,
   uint32_t resp_size, int send_fd, bool * transport_failed)
 {
   *transport_failed = false;
@@ -331,7 +362,7 @@ static int daemon_call_locked(
   g_stamps = CallStamps{};
   g_stamps.send_begin = bench_timing_now_ns();
 #endif
-  if (sendmsg(agnocast_fd, &send_msg, MSG_NOSIGNAL) < 0) {
+  if (sendmsg(fd, &send_msg, MSG_NOSIGNAL) < 0) {
     *transport_failed = is_transport_error(errno);
     return -1;
   }
@@ -356,7 +387,7 @@ static int daemon_call_locked(
   msghdr recv_msg{};
   recv_msg.msg_iov = riov;
   recv_msg.msg_iovlen = static_cast<size_t>(n_riov);
-  if (recv_response(&recv_msg) < 0) {
+  if (recv_response(fd, &recv_msg) < 0) {
     *transport_failed = is_transport_error(errno);
     return -1;
   }
@@ -692,14 +723,17 @@ std::shared_ptr<ClientChannel> make_channel(int * memfd)
 
 struct CallOptions
 {
-  // Runs under socket_mtx right after a successful reply, so a restore cannot
-  // slip in between the daemon committing something and this process
-  // recording it.
+  // Runs right after a successful reply, still under the shared conn_rwlock
+  // (and socket_mtx on agnocast_fd), so a restore cannot slip in between the
+  // daemon committing something and this process recording it.
   void (*on_success)(void *) = nullptr;
   void * ctx = nullptr;
 };
 
 std::atomic<uint64_t> g_conn_generation{0};
+// The daemon instance agnocast_fd reaches (GET_INSTANCE); 0 until asked and
+// after a reconnect. Written under socket_mtx.
+std::atomic<uint64_t> g_daemon_instance{0};
 std::atomic<uint64_t> g_reconnect_count{0};
 std::mutex g_recover_mtx;
 std::condition_variable g_recover_cv;
@@ -746,7 +780,8 @@ int open_daemon_socket()
 int restore_call(uint32_t cmd, const void * req, uint32_t req_size, int send_fd, const char * what)
 {
   bool transport_failed = false;
-  const int r = daemon_call_locked(cmd, req, req_size, nullptr, 0, send_fd, &transport_failed);
+  const int r =
+    daemon_call_locked(agnocast_fd, cmd, req, req_size, nullptr, 0, send_fd, &transport_failed);
   if (r < 0 && transport_failed) return -2;
   if (r < 0) {
     // A daemon that cannot take this process back answers every retry the
@@ -981,7 +1016,10 @@ bool reconnect_and_restore(int64_t deadline_ns)
   while (true) {
     const int fd = open_daemon_socket();
     if (fd >= 0) {
+      ExclusiveConnLock conn_lock;
       std::lock_guard<std::mutex> lock(socket_mtx);
+      // agnocast_fd is about to reach another daemon instance.
+      g_daemon_instance.store(0);
       if (agnocast_fd < 0) {
         close(fd);
         return false;
@@ -1052,6 +1090,165 @@ void watcher_main()
   }
 }
 
+// ---- Per-thread connections (AGNOCAST_DAEMON_CONN_PER_THREAD=1) ----
+//
+// With one connection, requests of different threads queue behind each other
+// on socket_mtx even when they concern different topics, and a high-priority
+// thread waits for a low-priority one's request. With this set, the frequent
+// requests go over a connection of the calling thread's own, served by a
+// daemon thread of its own. Registrations, queries and restores stay on
+// agnocast_fd. See "Connections of one process" in protocol.h.
+
+bool conn_per_thread_enabled()
+{
+  static const bool enabled = [] {
+    const char * v = std::getenv("AGNOCAST_DAEMON_CONN_PER_THREAD");
+    return v != nullptr && std::strcmp(v, "1") == 0;
+  }();
+  return enabled;
+}
+
+bool uses_thread_conn(uint32_t cmd)
+{
+  switch (cmd) {
+    case AGNOCAST_CMD_PUBLISH_MSG:
+    case AGNOCAST_CMD_GET_SUBSCRIBER_NUM:
+    case AGNOCAST_CMD_RECEIVE_MSG:
+    case AGNOCAST_CMD_TAKE_MSG:
+    case AGNOCAST_CMD_RELEASE_SUB_REF:
+      return conn_per_thread_enabled();
+    default:
+      return false;
+  }
+}
+
+// GET_INSTANCE over fd; 0 when it failed.
+uint64_t query_instance(int fd, bool * transport_failed)
+{
+  GetInstanceResponse resp{};
+  if (
+    daemon_call_locked(
+      fd, AGNOCAST_CMD_GET_INSTANCE, nullptr, 0, &resp, sizeof(resp), -1, transport_failed) < 0) {
+    return 0;
+  }
+  return resp.instance;
+}
+
+bool control_conn_hung_up()
+{
+  pollfd p{agnocast_fd, POLLRDHUP, 0};
+  return poll(&p, 1, 0) > 0 && (p.revents & (POLLHUP | POLLRDHUP | POLLERR)) != 0;
+}
+
+// Every per-thread connection of this process, so that a forked child closes
+// them: otherwise the child would keep the parent's connections open, and the
+// daemon would not see the parent die while the child lives.
+constexpr int kMaxThreadConns = 1024;
+std::mutex g_thread_conn_mtx;
+int g_thread_conn_fds[kMaxThreadConns];  // fd + 1; 0 marks a free slot
+
+void thread_conn_atfork_prepare()
+{
+  g_thread_conn_mtx.lock();
+}
+void thread_conn_atfork_parent()
+{
+  g_thread_conn_mtx.unlock();
+}
+void thread_conn_atfork_child()
+{
+  for (int & v : g_thread_conn_fds) {
+    if (v != 0) close(v - 1);
+    v = 0;
+  }
+  g_thread_conn_mtx.unlock();
+}
+
+struct ThreadConn
+{
+  int fd = -1;
+  int slot = -1;
+  pid_t owner = 0;
+  uint64_t gen = 0;
+
+  // Closes the connection unless it was inherited through fork, whose child
+  // has closed it already (thread_conn_atfork_child).
+  void drop()
+  {
+    if (fd >= 0 && owner == getpid()) {
+      std::lock_guard<std::mutex> lock(g_thread_conn_mtx);
+      if (slot >= 0 && g_thread_conn_fds[slot] == fd + 1) g_thread_conn_fds[slot] = 0;
+      close(fd);
+    }
+    fd = -1;
+    slot = -1;
+  }
+  ~ThreadConn() { drop(); }
+};
+thread_local ThreadConn t_conn;
+
+// The calling thread's connection, opened on first use and after a reconnect.
+// A new one must reach the daemon agnocast_fd reaches: after a daemon restart
+// it could reach the new daemon before this process restored, and a request
+// there would wait out the grace period that waits for this very process.
+// -1 with *transport_failed when that is so (the caller recovers); -1 without
+// it when no connection could be had (the caller uses agnocast_fd). Caller
+// holds the shared conn_rwlock.
+int thread_conn(uint64_t gen, bool * transport_failed)
+{
+  *transport_failed = false;
+  const pid_t self = getpid();
+  if (t_conn.fd >= 0 && t_conn.owner == self && t_conn.gen == gen) return t_conn.fd;
+  t_conn.drop();
+
+  static std::once_flag atfork_once;
+  std::call_once(atfork_once, [] {
+    pthread_atfork(thread_conn_atfork_prepare, thread_conn_atfork_parent, thread_conn_atfork_child);
+  });
+
+  uint64_t expected = g_daemon_instance.load(std::memory_order_acquire);
+  if (expected == 0) {
+    std::lock_guard<std::mutex> lock(socket_mtx);
+    expected = g_daemon_instance.load();
+    if (expected == 0) {
+      expected = query_instance(agnocast_fd, transport_failed);
+      if (expected == 0) return -1;
+      g_daemon_instance.store(expected, std::memory_order_release);
+    }
+  }
+
+  const int fd = open_daemon_socket();
+  if (fd < 0) return -1;
+  bool broken = false;
+  if (query_instance(fd, &broken) != expected) {
+    close(fd);
+    // The daemon agnocast_fd reaches is gone exactly when its end has hung up.
+    *transport_failed = control_conn_hung_up();
+    return -1;
+  }
+
+  int slot = -1;
+  {
+    std::lock_guard<std::mutex> lock(g_thread_conn_mtx);
+    for (int i = 0; i < kMaxThreadConns; i++) {
+      if (g_thread_conn_fds[i] == 0) {
+        g_thread_conn_fds[i] = fd + 1;
+        slot = i;
+        break;
+      }
+    }
+  }
+  if (slot < 0) {
+    close(fd);
+    return -1;
+  }
+  t_conn.fd = fd;
+  t_conn.slot = slot;
+  t_conn.owner = self;
+  t_conn.gen = gen;
+  return fd;
+}
+
 // Started with the first publisher or subscriber, when the heap is usable.
 void ensure_watcher()
 {
@@ -1078,11 +1275,25 @@ static int daemon_call(
     int r = 0;
     int saved_errno = 0;
     {
-      std::lock_guard<std::mutex> lock(socket_mtx);
-      r = daemon_call_locked(
-        cmd, req_payload, req_size, resp_payload, resp_size, send_fd, &transport_failed);
-      saved_errno = errno;
-      if (r == 0 && opts != nullptr && opts->on_success != nullptr) opts->on_success(opts->ctx);
+      SharedConnLock conn_lock;
+      const int own_fd = uses_thread_conn(cmd) ? thread_conn(gen, &transport_failed) : -1;
+      if (transport_failed) {
+        r = -1;
+        saved_errno = ECONNRESET;
+      } else if (own_fd >= 0) {
+        r = daemon_call_locked(
+          own_fd, cmd, req_payload, req_size, resp_payload, resp_size, send_fd, &transport_failed);
+        saved_errno = errno;
+        if (r == 0 && opts != nullptr && opts->on_success != nullptr) opts->on_success(opts->ctx);
+        if (transport_failed) t_conn.drop();
+      } else {
+        std::lock_guard<std::mutex> lock(socket_mtx);
+        r = daemon_call_locked(
+          agnocast_fd, cmd, req_payload, req_size, resp_payload, resp_size, send_fd,
+          &transport_failed);
+        saved_errno = errno;
+        if (r == 0 && opts != nullptr && opts->on_success != nullptr) opts->on_success(opts->ctx);
+      }
     }
     if (r == 0 || !transport_failed || !reconnect_enabled()) {
       errno = saved_errno;
