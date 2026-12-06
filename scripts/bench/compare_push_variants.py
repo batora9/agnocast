@@ -54,7 +54,7 @@ def main():
         return 1
     root = sys.argv[1]
     variants = sys.argv[2:] or [
-        v for v in ["base", "fast", "notify", "both"] if os.path.isdir(os.path.join(root, v))
+        v for v in ["base", "fast"] if os.path.isdir(os.path.join(root, v))
     ]
     fmt = lambda v: "     -" if v is None else f"{v:6.1f}"
     for col, label in (("p50_us", "p50"), ("p999_us", "p99.9")):
