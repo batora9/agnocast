@@ -44,6 +44,13 @@ for i in $(seq 0 $((NSUB - 1))); do
   SUBS+=($!)
 done
 for _ in $(seq 200); do [[ $(ls "$OUT"/sync/*.ready 2>/dev/null | wc -l) -ge $((NSUB + 1)) ]] && break; sleep 0.1; done
+# EXTRA_PUB_PROCS=<n>: n more tight-loop publisher processes on topics of
+# their own, so publishes of different topics reach the daemon at once.
+for i in $(seq 0 $((${EXTRA_PUB_PROCS:-0} - 1))); do
+  mkdir -p "$OUT/extra/sync"; touch "$OUT/extra/sync/START"
+  run "$PUB" --ros-args -p topic:=/hold_p$i -p qos_depth:=$DEPTH -p sync_dir:="$OUT/extra/sync" \
+    > "$OUT/extra/p$i.log" 2>&1 &
+done
 touch "$OUT/sync/START"
 if [[ -n "${FAULT_POINT:-}${CORRUPT_HIT:-}" ]]; then
   wait $D1 2>/dev/null
@@ -60,6 +67,11 @@ for attempt in 1 2 3; do
   wait $D2 2>/dev/null; crashes=$((crashes + 1)); D2=""
 done
 if [[ -n "$D2" ]]; then
+  # Holders act on DROP only once SNAP has stopped their executor; without it
+  # they keep their latest message, and each one lagging behind the depth
+  # window would count as outstanding.
+  touch "$OUT/sync/SNAP"
+  for _ in $(seq 100); do [[ $(ls "$OUT"/sync/sub_*.paused 2>/dev/null | wc -l) -ge $NSUB ]] && break; sleep 0.05; done
   touch "$OUT/sync/DROP"
   for _ in $(seq 100); do [[ $(ls "$OUT"/sync/sub_*.dropped 2>/dev/null | wc -l) -ge $NSUB ]] && break; sleep 0.05; done
   sleep 0.5

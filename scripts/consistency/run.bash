@@ -186,6 +186,9 @@ fi
 STATUS_FILE="${OUTPUT_DIR}/publisher_status.txt"
 SYNC_DIR="${OUTPUT_DIR}/sync"
 LOG_DIR="${OUTPUT_DIR}/logs"
+# Markers of an earlier trial in the same directory (PAUSE, *.flushed, ...)
+# would end this one before it starts.
+rm -rf "${SYNC_DIR:?}"
 mkdir -p "${LOG_DIR}" "${SYNC_DIR}"
 
 bg_launch "${LOG_DIR}/publisher.log" "${PUB_BIN}" --ros-args \
