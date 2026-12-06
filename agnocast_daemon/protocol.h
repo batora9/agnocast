@@ -117,6 +117,10 @@ typedef enum {
   AGNOCAST_CMD_RESTORE_ENTRIES = 69,
   AGNOCAST_CMD_RESTORE_DONE = 70,
   AGNOCAST_CMD_GET_RECOVERY_STATUS = 71,
+  /* Names the daemon instance, so a client can tell whether a connection it
+   * opens reaches the daemon its first connection does. See "Connections of
+   * one process" below. */
+  AGNOCAST_CMD_GET_INSTANCE = 72,
 } CommandType;
 
 /* --------------------------------------------------------------------------
@@ -927,6 +931,29 @@ struct RestoreEntriesRequest
 
 /* ---- AGNOCAST_CMD_RESTORE_DONE (70) ---- no payload either way */
 
+/* --------------------------------------------------------------------------
+ * Connections of one process
+ *
+ * A process may open more than one connection (AGNOCAST_DAEMON_CONN_PER_THREAD
+ * gives each thread its own for the frequent requests). The daemon treats
+ * every connection from one pid as that process: it cleans the process up
+ * only when the last of them closes, so a request still queued on one is
+ * served before the cleanup, as on a single connection.
+ *
+ * A connection opened after the daemon restarted reaches the new daemon,
+ * while the process may not have restored yet; a request on it would wait out
+ * the grace period that is waiting for this very process. Before using a
+ * further connection the client compares its GET_INSTANCE answer with the one
+ * its first connection gave, and treats a mismatch as a broken connection.
+ * -------------------------------------------------------------------------- */
+
+/* ---- AGNOCAST_CMD_GET_INSTANCE (72) ---- */
+/* Request: no payload. Served during the grace period. */
+struct GetInstanceResponse
+{
+  uint64_t instance; /* nonzero, differs between daemon runs */
+};
+
 /* ---- AGNOCAST_CMD_GET_RECOVERY_STATUS (71) ---- */
 struct GetRecoveryStatusResponse
 {
@@ -989,6 +1016,7 @@ static_assert(
   sizeof(struct RestoreSubscriberRequest) == 536, "RestoreSubscriberRequest must be 536 bytes");
 static_assert(
   sizeof(struct RestoreEntriesRequest) == 528, "RestoreEntriesRequest must be 528 bytes");
+static_assert(sizeof(struct GetInstanceResponse) == 8, "GetInstanceResponse must be 8 bytes");
 static_assert(
   sizeof(struct GetRecoveryStatusResponse) == 56, "GetRecoveryStatusResponse must be 56 bytes");
 #else

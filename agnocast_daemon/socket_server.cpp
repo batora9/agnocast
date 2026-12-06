@@ -176,14 +176,27 @@ void SocketServer::accept_client()
   {
     std::lock_guard<std::mutex> lock(clients_mtx_);
     client_fds_.insert(client_fd);
+    pid_connections_[cred.pid]++;
     active_clients_.fetch_add(1);
   }
   std::thread([this, client_fd, pid = cred.pid]() {
     handle_client(client_fd, pid);
+    bool last = false;
     {
       std::lock_guard<std::mutex> lock(clients_mtx_);
       client_fds_.erase(client_fd);
+      const auto it = pid_connections_.find(pid);
+      if (it != pid_connections_.end() && --it->second == 0) {
+        pid_connections_.erase(it);
+        last = true;
+      }
     }
+    // The process is gone once its last connection is: a thread that exits
+    // closes only its own (protocol.h, "Connections of one process"). Every
+    // request the process queued on any of them has been served by now.
+    // A daemon that is shutting down leaves its clients registered: they are
+    // alive, and the next daemon takes them back (protocol.h).
+    if (last && !shutdown_requested_) handlers_.on_client_disconnect(pid);
     close(client_fd);
     active_clients_.fetch_sub(1);
   }).detach();
@@ -270,10 +283,6 @@ void SocketServer::handle_client(int client_fd, pid_t client_pid)
     const void * payload = (hdr.payload_size > 0) ? buf.data() + sizeof(RequestHeader) : nullptr;
     handlers_.dispatch(client_fd, client_pid, hdr, payload, recv_fd_guard.release());
   }
-
-  // A daemon that is shutting down leaves its clients registered: they are
-  // alive, and the next daemon takes them back (protocol.h).
-  if (!shutdown_requested_) handlers_.on_client_disconnect(client_pid);
 }
 
 void SocketServer::stop_clients() noexcept

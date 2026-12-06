@@ -11,6 +11,7 @@
 #include <sys/mman.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
+#include <time.h>
 #include <unistd.h>
 
 #include <algorithm>
@@ -826,8 +827,24 @@ BridgeInfo * find_bridge_info(MetadataStore & store, const std::string & topic_n
 // CommandHandlers
 // ============================================================
 
+namespace
+{
+
+// Differs between daemon runs: the pid in the high half, the start time in the
+// low one. Never 0, which clients use for "not known yet".
+uint64_t make_instance_id()
+{
+  timespec ts{};
+  clock_gettime(CLOCK_MONOTONIC, &ts);
+  const uint64_t ns = static_cast<uint64_t>(ts.tv_sec) * 1000000000ULL + ts.tv_nsec;
+  const uint64_t id = (static_cast<uint64_t>(getpid()) << 32) ^ (ns & 0xffffffffULL) ^ (ns >> 32);
+  return id != 0 ? id : 1;
+}
+
+}  // namespace
+
 CommandHandlers::CommandHandlers(MetadataStore & store, MemoryAllocator & allocator)
-: store_(store), allocator_(allocator)
+: store_(store), allocator_(allocator), instance_(make_instance_id())
 {
 }
 
@@ -996,6 +1013,12 @@ void CommandHandlers::dispatch(
     case AGNOCAST_CMD_GET_RECOVERY_STATUS:
       handle_get_recovery_status(client_fd);
       break;
+    case AGNOCAST_CMD_GET_INSTANCE: {
+      GetInstanceResponse resp{};
+      resp.instance = instance_;
+      send_response(client_fd, 0, &resp, sizeof(resp));
+      break;
+    }
     default:
       send_response(client_fd, EINVAL);
       break;
@@ -2338,6 +2361,7 @@ void CommandHandlers::gate_on_recovery(pid_t pid, uint32_t command)
   switch (command) {
     case AGNOCAST_CMD_GET_VERSION:
     case AGNOCAST_CMD_GET_RECOVERY_STATUS:
+    case AGNOCAST_CMD_GET_INSTANCE:
     case AGNOCAST_CMD_RESTORE_PROCESS:
     case AGNOCAST_CMD_RESTORE_MAPPINGS:
     case AGNOCAST_CMD_RESTORE_PUBLISHER:

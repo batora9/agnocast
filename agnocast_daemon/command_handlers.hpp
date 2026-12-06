@@ -49,6 +49,7 @@ public:
 private:
   MetadataStore & store_;
   MemoryAllocator & allocator_;
+  const uint64_t instance_;  // AGNOCAST_CMD_GET_INSTANCE
 
   static void send_response(int fd, int32_t error_code);
   static void send_response(

@@ -11,6 +11,7 @@
 #include <atomic>
 #include <mutex>
 #include <string>
+#include <unordered_map>
 #include <unordered_set>
 
 // Unix Domain Socket server for the Agnocast daemon.
@@ -52,6 +53,9 @@ private:
   // waited for, so no handler thread outlives the handlers it calls.
   std::mutex clients_mtx_;
   std::unordered_set<int> client_fds_;
+  // Open connections per client pid; the process is cleaned up when its last
+  // one closes.
+  std::unordered_map<pid_t, int> pid_connections_;
   std::atomic<int> active_clients_{0};
   void stop_clients() noexcept;
 
