@@ -39,6 +39,8 @@ PUB_HIGH_PRIO=0
 # Extra environment for every client (sudo drops the caller's), e.g.
 # "AGNOCAST_DAEMON_CONN_PER_THREAD=1".
 CLIENT_ENV=""
+# Extra environment for the daemon, e.g. "AGNOCAST_DAEMON_FAST_PUSH=1".
+DAEMON_ENV=""
 
 while [[ $# -gt 0 ]]; do
   case "$1" in
@@ -58,6 +60,7 @@ while [[ $# -gt 0 ]]; do
   --pub-high-prio-thread) PUB_HIGH_PRIO_THREAD="$2"; shift 2 ;;
   --pub-high-prio) PUB_HIGH_PRIO="$2"; shift 2 ;;
   --client-env) CLIENT_ENV="$2"; shift 2 ;;
+  --daemon-env) DAEMON_ENV="$2"; shift 2 ;;
   -h | --help) sed -n '3,14p' "${BASH_SOURCE[0]}"; exit 0 ;;
   *) die "unknown option: $1" ;;
   esac
@@ -123,6 +126,11 @@ elif [[ "${DAEMON_RT_PRIORITY}" -gt 0 ]]; then
   DAEMON_LAUNCH_PREFIX="sudo chrt -f ${DAEMON_RT_PRIORITY}"
 fi
 
+# sudo drops the caller's environment, so the daemon gets its own through env.
+if [[ -n "${DAEMON_ENV}" ]]; then
+  DAEMON_LAUNCH_PREFIX="${DAEMON_LAUNCH_PREFIX:-} env ${DAEMON_ENV}"
+fi
+
 cleanup() {
   stop_daemon
   if [[ -n "${ORIGINAL_RT_RUNTIME}" ]]; then
@@ -160,6 +168,7 @@ echo "  QoS depth:   ${QOS_DEPTH}"
 echo "  RT sched:    ${USE_RT}"
 echo "  Publishers:  $([[ "${PUB_THREADS}" == "true" ]] && echo "1 process, ${NUM_TOPICS} threads" || echo "1 process per topic")"
 [[ -n "${CLIENT_ENV}" ]] && echo "  Client env:  ${CLIENT_ENV}"
+[[ -n "${DAEMON_ENV}" ]] && echo "  Daemon env:  ${DAEMON_ENV}"
 if [[ "${DAEMON_RT_PRIORITY}" -gt 0 ]]; then
   echo "  Daemon RT:   SCHED_FIFO ${DAEMON_RT_PRIORITY}"
 else
