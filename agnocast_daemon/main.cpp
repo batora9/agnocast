@@ -1,13 +1,19 @@
 // SPDX-License-Identifier: Apache-2.0
 #include "memory_allocator.hpp"
+#include "metadata_dump.hpp"
 #include "metadata_store.hpp"
 #include "protocol.h"
 #include "socket_server.hpp"
 
+#include <pthread.h>
+
+#include <atomic>
 #include <csignal>
 #include <cstdio>
 #include <cstdlib>
 #include <stdexcept>
+#include <string>
+#include <thread>
 
 // Global pointer used by the signal handler to request a graceful shutdown.
 // Written once (before run()) and read from signal context — safe in practice
@@ -20,6 +26,54 @@ static void signal_handler(int /*signo*/) noexcept
     g_server->request_shutdown();
   }
 }
+
+// Where SIGUSR1 makes the daemon write its metadata (metadata_dump.hpp).
+#define AGNOCAST_DAEMON_DUMP_PATH "/tmp/agnocast_daemon_dump.json"
+
+// Serves SIGUSR1 on a thread of its own: a dump takes locks, which a signal
+// handler must not. SIGUSR1 is blocked in every thread (main() blocks it before
+// any is created), so it is only ever delivered here, through sigwait.
+static void dump_on_sigusr1(const MetadataStore & store, const std::atomic<bool> & stopping)
+{
+  const char * env = std::getenv("AGNOCAST_DAEMON_DUMP_PATH");
+  const std::string path = (env != nullptr && env[0] != '\0') ? env : AGNOCAST_DAEMON_DUMP_PATH;
+  sigset_t set;
+  sigemptyset(&set);
+  sigaddset(&set, SIGUSR1);
+  for (;;) {
+    int signo = 0;
+    if (sigwait(&set, &signo) != 0) continue;
+    if (stopping.load()) return;
+    if (dump_metadata_to_file(store, path)) {
+      fprintf(stderr, "agnocast_daemon: metadata dumped to %s\n", path.c_str());
+    } else {
+      fprintf(stderr, "agnocast_daemon: could not write the metadata dump to %s\n", path.c_str());
+    }
+  }
+}
+
+// Owns the dump thread and stops it on every way out of main()'s try block,
+// including an exception, before the store it reads is destroyed.
+class DumpThread
+{
+public:
+  explicit DumpThread(const MetadataStore & store)
+  : thread_(dump_on_sigusr1, std::cref(store), std::cref(stopping_))
+  {
+  }
+  ~DumpThread()
+  {
+    stopping_.store(true);
+    pthread_kill(thread_.native_handle(), SIGUSR1);
+    thread_.join();
+  }
+  DumpThread(const DumpThread &) = delete;
+  DumpThread & operator=(const DumpThread &) = delete;
+
+private:
+  std::atomic<bool> stopping_{false};
+  std::thread thread_;
+};
 
 int main()
 {
@@ -36,12 +90,19 @@ int main()
   sigaction(SIGTERM, &sa, nullptr);
   sigaction(SIGINT, &sa, nullptr);
 
+  // Before any thread exists, so that all of them inherit the mask.
+  sigset_t usr1;
+  sigemptyset(&usr1);
+  sigaddset(&usr1, SIGUSR1);
+  pthread_sigmask(SIG_BLOCK, &usr1, nullptr);
+
   try {
     MemoryAllocator allocator;
     MetadataStore store;
     SocketServer server(store, allocator);
 
     g_server = &server;
+    DumpThread dump_thread(store);
 
     fprintf(stderr, "agnocast_daemon: started (socket: %s)\n", AGNOCAST_DAEMON_SOCKET_PATH);
     // AGNOCAST_DAEMON_STATE_PATH overrides where the clients' pids are kept.
