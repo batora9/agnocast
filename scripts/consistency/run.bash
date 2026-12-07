@@ -135,6 +135,33 @@ outstanding_in_range() {
   [[ "${out}" -ge "${lo}" && "${out}" -le "${hi}" ]]
 }
 
+# Ask the daemon to write its metadata (SIGUSR1, see agnocast_daemon/main.cpp)
+# and copy it to $1. Warns instead of failing: the dump is a diagnostic.
+DAEMON_DUMP_PATH="/tmp/agnocast_daemon_dump.json"
+dump_daemon_metadata() {
+  local dest="$1" dpid
+  # SIGUSR1 kills a daemon built before the dump existed.
+  if ! grep -q "metadata dumped to" "${AGNOCAST_DAEMON_BIN}" 2>/dev/null; then
+    echo "WARNING: ${AGNOCAST_DAEMON_BIN} has no metadata dump; rebuild it" >&2
+    return 0
+  fi
+  dpid=$(pgrep -n -x agnocast_daemon 2>/dev/null || true)
+  if [[ -z "${dpid}" ]]; then
+    echo "WARNING: no agnocast_daemon to dump" >&2
+    return 0
+  fi
+  ${DAEMON_STOP_PREFIX} rm -f "${DAEMON_DUMP_PATH}" 2>/dev/null || true
+  ${DAEMON_STOP_PREFIX} kill -USR1 "${dpid}"
+  for _ in $(seq 1 100); do
+    if [[ -f "${DAEMON_DUMP_PATH}" ]]; then
+      cp "${DAEMON_DUMP_PATH}" "${dest}"
+      return 0
+    fi
+    sleep 0.05
+  done
+  echo "WARNING: agnocast_daemon (pid ${dpid}) did not write ${DAEMON_DUMP_PATH}" >&2
+}
+
 wait_for_clean_state() {
   pkill -9 -f '[c]onsistency_publisher|[c]onsistency_subscriber|[c]onsistency_observer' 2>/dev/null || true
   for _ in $(seq 1 40); do
@@ -328,7 +355,10 @@ if [[ "${CRASH_ROLE}" == "sub" ]]; then
     die "publisher did not flush outstanding. See ${LOG_DIR}"
   fi
   if [[ -f "${STATUS_FILE}" ]]; then
-    cp "${STATUS_FILE}" "${OUTPUT_DIR}/outstanding.txt"
+    # The publisher keeps replacing the file (write then rename), which makes cp
+    # give up mid-copy. cat reads the one file it opened, old or new, whole.
+    status_line="$(cat "${STATUS_FILE}")"
+    printf '%s\n' "${status_line}" >"${OUTPUT_DIR}/outstanding.txt"
   else
     die "publisher status file missing after subscriber crash"
   fi
@@ -355,6 +385,13 @@ if ! launch_env "${OBS_BIN}" --ros-args \
   -p output:="${OUTPUT_DIR}/snapshot.json" \
   >"${LOG_DIR}/observer_snapshot.log" 2>&1; then
   die "post-cleanup snapshot failed. See ${LOG_DIR}/observer_snapshot.log"
+fi
+
+# Everyone is paused, so the daemon's metadata is stable: record which
+# subscriber references each entry (daemon_dump.json). A reference whose
+# subscriber is gone shows up in orphan_refs; summarize.py reports them.
+if [[ "${BACKEND}" == "daemon" ]]; then
+  dump_daemon_metadata "${OUTPUT_DIR}/daemon_dump.json"
 fi
 
 if [[ "${CRASH_ROLE}" == "pub" ]]; then

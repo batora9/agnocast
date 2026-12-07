@@ -70,8 +70,56 @@ def check_golden(golden_dir: Path, crash_role: str, qos_depth: int) -> int:
     return 0
 
 
+def orphan_refs(dump_path: Path) -> list[dict[str, Any]] | None:
+    """References in daemon_dump.json whose subscriber is no longer registered."""
+    if not dump_path.is_file():
+        return None
+    dump = load_json(dump_path)
+    return [o for t in dump.get("topics", []) for o in t.get("orphan_refs", [])]
+
+
+def describe_cell(cell: Path, crash_role: str, kill_snaps: list[Path]) -> str:
+    """Per-cell diagnostics, printed to stderr so the table on stdout stays parseable.
+
+    For subscriber crashes: the outstanding counts of the golden runs and of the
+    kill trials, the kill trials outside the golden range (+1 for a publish in
+    flight), and, from the daemon's metadata dumps, the trials that left a
+    reference of an unregistered subscriber (a leak by construction).
+    """
+    lines = [f"{cell}:"]
+    if crash_role == "sub":
+        golden = [
+            v
+            for p in sorted((cell / "golden").glob("run_*/outstanding.txt"))
+            if (v := read_outstanding(p)) is not None
+        ]
+        kills = {p.parent.name: read_outstanding(p.parent / "outstanding.txt") for p in kill_snaps}
+        counts: dict[Any, int] = {}
+        for v in kills.values():
+            counts[v] = counts.get(v, 0) + 1
+        lines.append(f"  golden outstanding: {sorted(golden)}")
+        lines.append(
+            "  kill outstanding: "
+            + ", ".join(f"{k}: {c}" for k, c in sorted(counts.items(), key=lambda kv: str(kv[0])))
+        )
+        if golden:
+            lo, hi = min(golden), max(golden) + 1
+            off = sorted(r for r, v in kills.items() if v is None or not lo <= v <= hi)
+            lines.append(f"  outside golden range [{lo}, {hi}]: {len(off)} {off}")
+    dumps = [(p.parent.name, orphan_refs(p.parent / "daemon_dump.json")) for p in kill_snaps]
+    dumped = [(r, o) for r, o in dumps if o is not None]
+    if dumped:
+        with_orphans = sorted(r for r, o in dumped if o)
+        lines.append(
+            f"  metadata dumps: {len(dumped)}/{len(dumps)}, "
+            f"with orphan refs: {len(with_orphans)} {with_orphans}"
+        )
+    return "\n".join(lines)
+
+
 def summarize(root: Path, qos_depth: int) -> int:
     rows = []
+    details = []
     for backend in ("kmod", "daemon"):
         for crash_role in ("sub", "pub"):
             cell = root / backend / crash_role
@@ -96,11 +144,14 @@ def summarize(root: Path, qos_depth: int) -> int:
                 elif publisher_lingering(snap_path.parent / "after_drop.json"):
                     leak += 1
             rows.append((backend, crash_role, n, match, str(leak)))
+            details.append(describe_cell(cell, crash_role, kill_snaps))
 
     if not rows:
         print(f"ERROR: no completed cells under {root}", file=sys.stderr)
         return 1
 
+    for d in details:
+        print(d, file=sys.stderr)
     print("backend,crash_role,n,membership_match,leak_count")
     for backend, crash_role, n, match, leak_cell in rows:
         print(f"{backend},{crash_role},{n},{match},{leak_cell}")

@@ -86,5 +86,22 @@ python3 scripts/consistency/summarize.py results/consistency
 
 Output columns: `backend,crash_role,n,membership_match,leak_count`.
 
+`leak_count` judges a subscriber crash by the fixed range `qos_depth` to
+`qos_depth+1`. Per-cell diagnostics go to stderr so the table stays parseable:
+the outstanding counts of the golden runs and of the kill trials, the kill
+trials outside the golden range (+1 for a publish in flight), and, for the
+daemon, how many trials left an orphan reference.
+
+For the daemon, every trial also records `daemon_dump.json` once everyone is
+paused: the daemon writes its metadata when it receives `SIGUSR1`
+(`agnocast_daemon/metadata_dump.hpp`). For each topic it lists the
+publishers; the subscribers, each with the entry ids still unread on its push
+ring; every entry with the ids of the subscribers referencing it; and
+`orphan_refs`, the references whose subscriber is no longer registered. An
+orphan reference is a leak by construction (nothing will clear it). Extra
+outstanding entries whose references belong to live holders are not. A daemon
+built before the dump existed would die on `SIGUSR1`, so `run.bash` skips the
+dump (with a warning) when the binary lacks it.
+
 Set `AGNOCAST_NO_DISCOVERY_AGENT=1` and `AGNOCAST_BRIDGE_MODE=off` are applied
 by the runner so query snapshots only contain the experiment endpoints.
