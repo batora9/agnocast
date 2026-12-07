@@ -65,7 +65,9 @@ fi
 
 # Do not pipe lsmod into grep -q under pipefail: grep closes the pipe on a
 # match, lsmod then exits 141 (SIGPIPE), and the check looks like a miss.
-if [[ ! -d /sys/module/agnocast ]]; then
+# The daemon backend does not use the kernel module, so a daemon-only run must
+# not fail on a module built for another kernel.
+if [[ "${SKIP_KMOD}" -eq 0 && ! -d /sys/module/agnocast ]]; then
   echo "==> Loading agnocast.ko"
   sudo insmod "${AGNOCAST_ROOT}/agnocast_kmod/agnocast.ko"
 fi
