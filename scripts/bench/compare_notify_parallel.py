@@ -22,7 +22,7 @@ import sys
 from collections import defaultdict
 
 PCTS = [0.5, 0.99, 0.999, 1.0]
-ORDER = ["serial", "cstate_on", "cstate_off"]
+ORDER = ["serial", "cstate_on", "cstate_off", "on", "off_all", "c1_all", "off_rt", "c1_rt"]
 METRICS = ("notify", "pubipc", "e2e", "first", "last", "spread")
 
 
@@ -81,6 +81,9 @@ def main():
             cells = [f"{mode:7s}", f"msgs={len(m['last'])}"]
             for k in METRICS:
                 cells.append(k + " " + "/".join(f"{pct(m[k], q):.1f}" for q in PCTS))
+            energy = os.path.join(d, "energy.txt")
+            if os.path.exists(energy):
+                cells.append(open(energy).readline().strip().replace("package_watts ", "pkgW="))
             print("  ".join(cells))
 
 
