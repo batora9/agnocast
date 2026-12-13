@@ -5,7 +5,10 @@
 // (topic_index, topic_index + 1, ...). The threads wake on a shared period
 // grid, as timers of one period created together do, so their publishes
 // overlap: this is what exercises requests of several threads of one process
-// to the daemon at once.
+// to the daemon at once. With shared_topic the threads all publish on
+// topic_index instead, so they also contend for that topic's lock; each message
+// id is then seq * kSharedTopicIdStride + thread index, so that subscribers can
+// tell the threads apart. The CSV files keep one per thread (topic_index + i).
 //
 // Each timer tick borrows a loaned message, stamps it, publishes it, and records
 // both the publish latency and the backend IPC round trip
@@ -104,9 +107,12 @@ class BenchPublisher : public agnocast::Node
   int num_threads_ = 0;
   int high_priority_thread_ = -1;
   int high_priority_ = 0;
+  bool shared_topic_ = false;
+  static constexpr int64_t kSharedTopicIdStride = 1000;
   struct Worker
   {
     int topic_index;
+    int64_t thread_index = 0;
     agnocast::Publisher<MessageT>::SharedPtr pub;
     std::vector<Sample> samples;
     int64_t seq = 0;
@@ -137,6 +143,7 @@ public:
     num_threads_ = this->declare_parameter<int>("num_threads", 0);
     high_priority_thread_ = this->declare_parameter<int>("high_priority_thread", -1);
     high_priority_ = this->declare_parameter<int>("high_priority", 0);
+    shared_topic_ = this->declare_parameter<bool>("shared_topic", false);
 
     const size_t expected_samples =
       static_cast<size_t>(rate_hz_ * (duration_sec_ + warmup_sec_)) + 1024;
@@ -145,8 +152,9 @@ public:
       for (int i = 0; i < num_threads_; i++) {
         auto w = std::make_unique<Worker>();
         w->topic_index = topic_index_ + i;
+        w->thread_index = i;
         w->pub = this->create_publisher<MessageT>(
-          topic_prefix_ + "_" + std::to_string(w->topic_index),
+          shared_topic_ ? topic_name : topic_prefix_ + "_" + std::to_string(w->topic_index),
           rclcpp::QoS(rclcpp::KeepLast(static_cast<size_t>(qos_depth_))));
         w->samples.reserve(expected_samples);
         workers_.push_back(std::move(w));
@@ -231,7 +239,7 @@ private:
       const int64_t timestamp = now_ns();
       const int64_t t0 = timestamp;
       auto message = w.pub->borrow_loaned_message();
-      message->id = w.seq;
+      message->id = shared_topic_ ? w.seq * kSharedTopicIdStride + w.thread_index : w.seq;
       message->timestamp = timestamp;
       w.pub->publish(std::move(message));
       const int64_t t1 = now_ns();

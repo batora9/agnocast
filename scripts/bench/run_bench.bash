@@ -41,6 +41,16 @@ PUB_HIGH_PRIO=0
 CLIENT_ENV=""
 # Extra environment for the daemon, e.g. "AGNOCAST_DAEMON_FAST_PUSH=1".
 DAEMON_ENV=""
+# --pub-shared-topic: with --pub-threads, every thread publishes on topic 0
+# (they contend for its lock); subscribers subscribe to topic 0 only.
+PUB_SHARED_TOPIC=false
+# --cpus LIST: the daemon, every client and the hog run on these CPUs (taskset).
+CPUS=""
+# --sub-rt-priority N: subscribers at SCHED_FIFO N instead of 80.
+SUB_RT_PRIORITY=80
+# --hog PRIO:PERIOD_US:BUSY_US: a periodic CPU load (rt_hog.c) at SCHED_FIFO
+# PRIO on --cpus during warmup and measurement; its lateness goes to hog.csv.
+HOG=""
 
 while [[ $# -gt 0 ]]; do
   case "$1" in
@@ -61,6 +71,10 @@ while [[ $# -gt 0 ]]; do
   --pub-high-prio) PUB_HIGH_PRIO="$2"; shift 2 ;;
   --client-env) CLIENT_ENV="$2"; shift 2 ;;
   --daemon-env) DAEMON_ENV="$2"; shift 2 ;;
+  --pub-shared-topic) PUB_SHARED_TOPIC=true; shift ;;
+  --cpus) CPUS="$2"; shift 2 ;;
+  --sub-rt-priority) SUB_RT_PRIORITY="$2"; shift 2 ;;
+  --hog) HOG="$2"; shift 2 ;;
   -h | --help) sed -n '3,14p' "${BASH_SOURCE[0]}"; exit 0 ;;
   *) die "unknown option: $1" ;;
   esac
@@ -76,7 +90,22 @@ BENCH_LD_LIBRARY_PATH="${LD_LIBRARY_PATH:-}"
 PUB_BIN="$(pub_bin "${BACKEND}")"
 SUB_BIN="$(sub_bin "${BACKEND}")"
 HEAPHOOK_LIB="$(heaphook_lib "${BACKEND}")"
-NUM_SUB_PROCS=$((NUM_TOPICS * NUM_SUBSCRIBERS))
+SUB_TOPICS=${NUM_TOPICS}
+if [[ "${PUB_SHARED_TOPIC}" == "true" ]]; then
+  [[ "${PUB_THREADS}" == "true" ]] || die "--pub-shared-topic needs --pub-threads"
+  SUB_TOPICS=1
+fi
+NUM_SUB_PROCS=$((SUB_TOPICS * NUM_SUBSCRIBERS))
+CPU_PREFIX=""
+[[ -n "${CPUS}" ]] && CPU_PREFIX="taskset -c ${CPUS}"
+HOG_BIN=""
+if [[ -n "${HOG}" ]]; then
+  [[ -n "${CPUS}" ]] || die "--hog needs --cpus"
+  IFS=':' read -r HOG_PRIO HOG_PERIOD_US HOG_BUSY_US <<<"${HOG}"
+  HOG_BIN="${BENCH_ROOT}/ws/rt_hog"
+  mkdir -p "$(dirname "${HOG_BIN}")"
+  cc -O2 -Wall -o "${HOG_BIN}" "${SCRIPT_DIR}/rt_hog.c" || die "cannot build rt_hog"
+fi
 
 # --- Privileges --------------------------------------------------------------
 #
@@ -130,6 +159,13 @@ fi
 if [[ -n "${DAEMON_ENV}" ]]; then
   DAEMON_LAUNCH_PREFIX="${DAEMON_LAUNCH_PREFIX:-} env ${DAEMON_ENV}"
 fi
+if [[ -n "${CPU_PREFIX}" ]]; then
+  DAEMON_LAUNCH_PREFIX="${DAEMON_LAUNCH_PREFIX:-} ${CPU_PREFIX}"
+fi
+SUB_RT_PREFIX="${RT_PREFIX}"
+if [[ "${USE_RT}" == "true" && "${SUB_RT_PRIORITY}" != "80" ]]; then
+  SUB_RT_PREFIX="sudo chrt -f ${SUB_RT_PRIORITY}"
+fi
 
 cleanup() {
   stop_daemon
@@ -161,6 +197,9 @@ fi
 echo "=== Agnocast benchmark: ${BACKEND} ($(backend_label "${BACKEND}")) ==="
 echo "  Topics:      ${NUM_TOPICS}"
 echo "  Subscribers: ${NUM_SUBSCRIBERS} per topic  (${NUM_SUB_PROCS} subscriber processes)"
+[[ "${PUB_SHARED_TOPIC}" == "true" ]] && echo "  Shared topic: every publisher thread on topic 0"
+[[ -n "${CPUS}" ]] && echo "  CPUs:        ${CPUS}"
+[[ -n "${HOG}" ]] && echo "  Hog:         SCHED_FIFO ${HOG_PRIO}, ${HOG_BUSY_US} us every ${HOG_PERIOD_US} us"
 echo "  Rate:        ${RATE_HZ} Hz"
 echo "  Duration:    ${WARMUP}s warmup + ${DURATION}s measurement + ${PUB_KEEP_ALIVE}s keep-alive"
 echo "  Iterations:  ${ITERATIONS}"
@@ -242,11 +281,11 @@ for iter in $(seq 0 $((ITERATIONS - 1))); do
   if [[ "${PUB_THREADS}" == "true" ]]; then
     PUB_PROCS=1
     PUB_EXTRA=(-p num_threads:="${NUM_TOPICS}" -p high_priority_thread:="${PUB_HIGH_PRIO_THREAD}"
-      -p high_priority:="${PUB_HIGH_PRIO}")
+      -p high_priority:="${PUB_HIGH_PRIO}" -p shared_topic:="${PUB_SHARED_TOPIC}")
   fi
   for topic_idx in $(seq 0 $((PUB_PROCS - 1))); do
     # shellcheck disable=SC2086
-    ${RT_PREFIX} env LD_LIBRARY_PATH="${BENCH_LD_LIBRARY_PATH}" LD_PRELOAD="${HEAPHOOK_LIB}" AGNOCAST_BRIDGE_MODE=off \
+    ${RT_PREFIX} ${CPU_PREFIX} env LD_LIBRARY_PATH="${BENCH_LD_LIBRARY_PATH}" LD_PRELOAD="${HEAPHOOK_LIB}" AGNOCAST_BRIDGE_MODE=off \
       AGNOCAST_NO_DISCOVERY_AGENT=1 ${RT_ENV} ${CLIENT_ENV} \
       "${PUB_BIN}" --ros-args \
       -p topic_prefix:="${TOPIC_PREFIX}" \
@@ -274,9 +313,9 @@ for iter in $(seq 0 $((ITERATIONS - 1))); do
   # Subscribers start only after every publisher has registered its topic.
   SUB_PIDS=()
   for sub_idx in $(seq 0 $((NUM_SUBSCRIBERS - 1))); do
-    for topic_idx in $(seq 0 $((NUM_TOPICS - 1))); do
+    for topic_idx in $(seq 0 $((SUB_TOPICS - 1))); do
       # shellcheck disable=SC2086
-      ${RT_PREFIX} env LD_LIBRARY_PATH="${BENCH_LD_LIBRARY_PATH}" LD_PRELOAD="${HEAPHOOK_LIB}" AGNOCAST_BRIDGE_MODE=off \
+      ${SUB_RT_PREFIX} ${CPU_PREFIX} env LD_LIBRARY_PATH="${BENCH_LD_LIBRARY_PATH}" LD_PRELOAD="${HEAPHOOK_LIB}" AGNOCAST_BRIDGE_MODE=off \
       AGNOCAST_NO_DISCOVERY_AGENT=1 ${RT_ENV} ${CLIENT_ENV} \
         "${SUB_BIN}" --ros-args \
         -p topic_prefix:="${TOPIC_PREFIX}" \
@@ -306,7 +345,15 @@ for iter in $(seq 0 $((ITERATIONS - 1))); do
   touch "${SYNC_DIR}/START"
   echo "  Barrier released after $((($(date +%s%N) - BARRIER_START_NS) / 1000000)) ms."
 
-  for pid in "${PUB_PIDS[@]}" "${SUB_PIDS[@]}"; do
+  HOG_PID=""
+  if [[ -n "${HOG_BIN}" ]]; then
+    # shellcheck disable=SC2086
+    sudo chrt -f "${HOG_PRIO}" ${CPU_PREFIX} "${HOG_BIN}" "${HOG_PERIOD_US}" "${HOG_BUSY_US}" \
+      "$((WARMUP + DURATION))" "${ITER_DIR}/hog.csv" >"${LOG_DIR}/hog.log" 2>&1 &
+    HOG_PID=$!
+  fi
+
+  for pid in "${PUB_PIDS[@]}" "${SUB_PIDS[@]}" ${HOG_PID}; do
     wait "${pid}" 2>/dev/null || true
   done
 
