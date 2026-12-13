@@ -138,10 +138,19 @@ Sched ceiling()
   return g_ceiling;
 }
 
+bool ceiling_enabled()
+{
+  static const bool enabled = [] {
+    const char * v = std::getenv("AGNOCAST_DAEMON_NO_PRIO_CEILING");
+    return !(v != nullptr && std::strcmp(v, "1") == 0);
+  }();
+  return enabled;
+}
+
 void note_bound(const Sched & s)
 {
   t_base = s;
-  t_lowered = s != g_ceiling;
+  t_lowered = s != g_ceiling && ceiling_enabled();
 }
 
 void enter_lock()

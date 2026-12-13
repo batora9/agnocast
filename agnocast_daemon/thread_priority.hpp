@@ -54,6 +54,11 @@ bool apply_to_self(const Sched & s);
 void set_ceiling(const Sched & s);
 Sched ceiling();
 
+// False with AGNOCAST_DAEMON_NO_PRIO_CEILING=1, which turns the ceiling off
+// (for the mixed-priority experiment: handlers then hold locks at their
+// clients' priority).
+bool ceiling_enabled();
+
 // The calling thread now runs at s outside locks (s is at most the ceiling).
 void note_bound(const Sched & s);
 
