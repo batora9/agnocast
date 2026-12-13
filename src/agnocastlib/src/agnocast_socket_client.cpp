@@ -11,6 +11,7 @@
 #include <pthread.h>
 #include <sys/mman.h>
 #include <sys/socket.h>
+#include <sys/syscall.h>
 #include <sys/un.h>
 #include <time.h>
 #include <unistd.h>
@@ -1140,6 +1141,21 @@ bool control_conn_hung_up()
   return poll(&p, 1, 0) > 0 && (p.revents & (POLLHUP | POLLRDHUP | POLLERR)) != 0;
 }
 
+// Names the calling thread to the daemon, which then serves fd at its
+// priority ("Handler priority" in protocol.h). False only when the connection
+// broke: a daemon that does not know the command, or one that does not follow
+// client priorities, still serves fd, at its launch priority.
+bool bind_thread(int fd)
+{
+  BindThreadRequest req{};
+  req.tid = static_cast<int32_t>(syscall(SYS_gettid));
+  BindThreadResponse resp{};
+  bool broken = false;
+  daemon_call_locked(
+    fd, AGNOCAST_CMD_BIND_THREAD, &req, sizeof(req), &resp, sizeof(resp), -1, &broken);
+  return !broken;
+}
+
 // Every per-thread connection of this process, so that a forked child closes
 // them: otherwise the child would keep the parent's connections open, and the
 // daemon would not see the parent die while the child lives.
@@ -1220,7 +1236,7 @@ int thread_conn(uint64_t gen, bool * transport_failed)
   const int fd = open_daemon_socket();
   if (fd < 0) return -1;
   bool broken = false;
-  if (query_instance(fd, &broken) != expected) {
+  if (query_instance(fd, &broken) != expected || !bind_thread(fd)) {
     close(fd);
     // The daemon agnocast_fd reaches is gone exactly when its end has hung up.
     *transport_failed = control_conn_hung_up();
