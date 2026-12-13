@@ -1012,8 +1012,12 @@ void CommandHandlers::handle_add_process(int fd, pid_t pid, const void * payload
 
   auto & inserted_proc = store_.proc_info_map_.emplace(pid, std::move(proc)).first->second;
   PERSIST(proc_put(inserted_proc));
+  PERSIST(commit());
   // Before the reply: a client this process knows of is in the state file.
-  persist_state_locked();
+  // Written after global_mutex_ is released; the snapshot keeps the order.
+  const StateSnapshot state = state_snapshot_locked();
+  glock.unlock();
+  write_state(state);
   send_response(fd, 0, &resp, sizeof(resp));
 }
 
@@ -1456,7 +1460,7 @@ void CommandHandlers::handle_get_exit_process(int fd)
   {
     std::unique_lock glock(store_.global_mutex_);
     for (auto & [pid, proc] : store_.proc_info_map_) {
-      if (!proc.exited) continue;
+      if (!proc.exited || proc.cleaning) continue;
 
       global_pid = pid;
       resp.pid = pid;
@@ -2055,15 +2059,37 @@ void CommandHandlers::handle_attach_subscriber_channel(
   send_response(fd, 0);
 }
 
+// In three steps, so that an exiting process holds global_mutex_ exclusively
+// only for what changes the maps: marking it exited, and at the end removing
+// what it left empty. The topics are cleaned in between under the shared
+// global_mutex_, one topic lock at a time, so publishing and receiving on the
+// other topics go on meanwhile. Throughout, the process is marked cleaning:
+// GET_EXIT_PROCESS does not reap it before the last step, and the recovery
+// passes over it (it is exited).
 void CommandHandlers::process_exit_cleanup(pid_t pid)
 {
-  std::vector<ExitSubscriptionEntry> unlink_subscriptions;
-
   {
     std::unique_lock glock(store_.global_mutex_);
-    if (!exit_cleanup_locked(pid, &unlink_subscriptions)) return;
-    persist_state_locked();
+    if (!exit_begin_locked(pid)) return;
   }
+
+  std::vector<ExitSubscriptionEntry> exit_subscriptions;
+  std::vector<TopicKey> emptied;
+  {
+    std::shared_lock glock(store_.global_mutex_);
+    for (auto & [key, wrapper_ptr] : store_.topic_map_) {
+      exit_topic_locked(*wrapper_ptr, key, pid, &exit_subscriptions, &emptied);
+    }
+  }
+
+  std::vector<ExitSubscriptionEntry> unlink_subscriptions;
+  StateSnapshot state;
+  {
+    std::unique_lock glock(store_.global_mutex_);
+    exit_finish_locked(pid, exit_subscriptions, emptied, &unlink_subscriptions);
+    state = state_snapshot_locked();
+  }
+  write_state(state);
 
   unlink_posix_resources_for_exit(pid, unlink_subscriptions);
   forget_restoring_client(pid);
@@ -2072,98 +2098,114 @@ void CommandHandlers::process_exit_cleanup(pid_t pid)
 bool CommandHandlers::exit_cleanup_locked(
   pid_t pid, std::vector<ExitSubscriptionEntry> * unlink_subscriptions)
 {
-  {
-    ProcessInfo * proc_info = store_.find_process(pid);
-    if (!proc_info) return false;
+  if (!exit_begin_locked(pid)) return false;
+  std::vector<ExitSubscriptionEntry> exit_subscriptions;
+  std::vector<TopicKey> emptied;
+  for (auto & [key, wrapper_ptr] : store_.topic_map_) {
+    exit_topic_locked(*wrapper_ptr, key, pid, &exit_subscriptions, &emptied);
+  }
+  exit_finish_locked(pid, exit_subscriptions, emptied, unlink_subscriptions);
+  return true;
+}
 
-    proc_info->exited = true;
-    PERSIST(proc_del(*proc_info));
+bool CommandHandlers::exit_begin_locked(pid_t pid)
+{
+  ProcessInfo * proc_info = store_.find_process(pid);
+  if (!proc_info || proc_info->cleaning) return false;
+  proc_info->exited = true;
+  proc_info->cleaning = true;
+  PERSIST(proc_del(*proc_info));
+  PERSIST(commit());
+  return true;
+}
+
+void CommandHandlers::exit_topic_locked(
+  TopicWrapper & topic, const TopicKey & key, pid_t pid,
+  std::vector<ExitSubscriptionEntry> * exit_subscriptions, std::vector<TopicKey> * emptied)
+{
+  TopicWrapper * wrapper = &topic;
+  std::unique_lock tlock(wrapper->topic_rwsem);
+  drain_release_rings(wrapper);
+
+  // Publisher exit cleanup
+  std::vector<int32_t> pubs_to_remove;
+  for (auto & [pub_id, pub_info] : wrapper->topic.pub_info_map) {
+    if (pub_info.pid != pid) continue;
+
+    std::vector<int64_t> entries_to_remove;
+    for (auto & [entry_id, en] : wrapper->topic.entries) {
+      if (en.publisher_id != pub_id) continue;
+      if (!is_referenced(en)) entries_to_remove.push_back(entry_id);
+    }
+    for (int64_t eid : entries_to_remove) {
+      PERSIST(entry_del(*wrapper, wrapper->topic.entries.at(eid)));
+      wrapper->topic.entries.erase(eid);
+      pub_info.entries_num--;
+    }
+    if (pub_info.entries_num == 0) pubs_to_remove.push_back(pub_id);
+  }
+  for (int32_t pub_id : pubs_to_remove) {
+    PERSIST(pub_del(*wrapper, wrapper->topic.pub_info_map.at(pub_id)));
+    wrapper->topic.pub_info_map.erase(pub_id);
+  }
+
+  // Subscriber exit cleanup
+  std::vector<int32_t> subs_to_remove;
+  for (auto & [sub_id, sub_info] : wrapper->topic.sub_info_map) {
+    if (sub_info.pid != pid) continue;
+    ExitSubscriptionEntry entry;
+    entry.topic_name = key.name;
+    entry.subscriber_id = sub_id;
+    exit_subscriptions->push_back(std::move(entry));
+    subs_to_remove.push_back(sub_id);
+  }
+  for (int32_t sub_id : subs_to_remove) {
+    if (SubscriberInfo * dying = find_subscriber_info(wrapper, sub_id);
+        dying != nullptr && dying->notify_eventfd >= 0) {
+      close(dying->notify_eventfd);
+    }
+    PERSIST(sub_del(*wrapper, wrapper->topic.sub_info_map.at(sub_id)));
+    wrapper->topic.sub_info_map.erase(sub_id);
+    cleanup_unreferenced_entries_from_exited_publishers(wrapper, sub_id, store_);
+  }
+
+  // Removed in the last step, which can change the map. Another process may
+  // join the topic before then; the last step checks again.
+  if (wrapper->topic.pub_info_map.empty() && wrapper->topic.sub_info_map.empty()) {
+    emptied->push_back(key);
+  }
+  // One topic is one step: a crash leaves whole topics cleaned up.
+  PERSIST(commit());
+}
+
+void CommandHandlers::exit_finish_locked(
+  pid_t pid, const std::vector<ExitSubscriptionEntry> & exit_subscriptions,
+  const std::vector<TopicKey> & emptied, std::vector<ExitSubscriptionEntry> * unlink_subscriptions)
+{
+  for (const auto & key : emptied) try_remove_empty_topic(store_, key);
+
+  std::vector<std::string> bridges_to_remove;
+  for (auto & [name, br] : store_.bridge_map_) {
+    if (br.pid == pid) bridges_to_remove.push_back(name);
+  }
+  for (const auto & name : bridges_to_remove) {
+    store_.bridge_map_.erase(name);
+  }
+
+  ProcessInfo * proc_info = store_.find_process(pid);
+  if (proc_info != nullptr) {
+    for (const auto & entry : exit_subscriptions) {
+      if (proc_info->exit_subscriptions.size() >= AGNOCAST_PROTO_MAX_SUBSCRIPTION_NUM_PER_PROCESS) {
+        break;
+      }
+      proc_info->exit_subscriptions.push_back(entry);
+    }
+    proc_info->cleaning = false;
     allocator_.free_memory(pid);
-
-    std::vector<TopicKey> topics_to_remove;
-
-    for (auto & [key, wrapper_ptr] : store_.topic_map_) {
-      TopicWrapper * wrapper = wrapper_ptr.get();
-      std::unique_lock tlock(wrapper->topic_rwsem);
-      drain_release_rings(wrapper);
-
-      // Publisher exit cleanup
-      std::vector<int32_t> pubs_to_remove;
-      for (auto & [pub_id, pub_info] : wrapper->topic.pub_info_map) {
-        if (pub_info.pid != pid) continue;
-
-        std::vector<int64_t> entries_to_remove;
-        for (auto & [entry_id, en] : wrapper->topic.entries) {
-          if (en.publisher_id != pub_id) continue;
-          if (!is_referenced(en)) entries_to_remove.push_back(entry_id);
-        }
-        for (int64_t eid : entries_to_remove) {
-          PERSIST(entry_del(*wrapper, wrapper->topic.entries.at(eid)));
-          wrapper->topic.entries.erase(eid);
-          pub_info.entries_num--;
-        }
-        if (pub_info.entries_num == 0) pubs_to_remove.push_back(pub_id);
-      }
-      for (int32_t pub_id : pubs_to_remove) {
-        PERSIST(pub_del(*wrapper, wrapper->topic.pub_info_map.at(pub_id)));
-        wrapper->topic.pub_info_map.erase(pub_id);
-      }
-
-      // Subscriber exit cleanup
-      std::vector<int32_t> subs_to_remove;
-      for (auto & [sub_id, sub_info] : wrapper->topic.sub_info_map) {
-        if (sub_info.pid != pid) continue;
-
-        if (
-          proc_info->exit_subscriptions.size() < AGNOCAST_PROTO_MAX_SUBSCRIPTION_NUM_PER_PROCESS) {
-          ExitSubscriptionEntry entry;
-          entry.topic_name = key.name;
-          entry.subscriber_id = sub_id;
-          proc_info->exit_subscriptions.push_back(std::move(entry));
-        }
-
-        subs_to_remove.push_back(sub_id);
-      }
-      for (int32_t sub_id : subs_to_remove) {
-        if (SubscriberInfo * dying = find_subscriber_info(wrapper, sub_id);
-            dying != nullptr && dying->notify_eventfd >= 0) {
-          close(dying->notify_eventfd);
-        }
-        PERSIST(sub_del(*wrapper, wrapper->topic.sub_info_map.at(sub_id)));
-        wrapper->topic.sub_info_map.erase(sub_id);
-        cleanup_unreferenced_entries_from_exited_publishers(wrapper, sub_id, store_);
-      }
-
-      if (wrapper->topic.pub_info_map.empty() && wrapper->topic.sub_info_map.empty()) {
-        for (auto & [eid, en] : wrapper->topic.entries) {
-          (void)eid;
-          PERSIST(entry_del(*wrapper, en));
-        }
-        wrapper->topic.entries.clear();
-        PERSIST(topic_del(*wrapper));
-        topics_to_remove.push_back(key);
-      }
-      // One topic is one step: a crash leaves whole topics cleaned up.
-      PERSIST(commit());
-    }
-
-    for (const auto & key : topics_to_remove) {
-      store_.topic_map_.erase(key);
-    }
-
-    std::vector<std::string> bridges_to_remove;
-    for (auto & [name, br] : store_.bridge_map_) {
-      if (br.pid == pid) bridges_to_remove.push_back(name);
-    }
-    for (const auto & name : bridges_to_remove) {
-      store_.bridge_map_.erase(name);
-    }
-
     // Snapshot for POSIX unlink after releasing metadata locks.
     *unlink_subscriptions = proc_info->exit_subscriptions;
-    PERSIST(commit());
   }
-  return true;
+  PERSIST(commit());
 }
 
 void CommandHandlers::on_client_disconnect(pid_t client_pid)
@@ -2191,9 +2233,33 @@ CommandHandlers::~CommandHandlers()
   }
 }
 
-void CommandHandlers::persist_state_locked()
+CommandHandlers::StateSnapshot CommandHandlers::state_snapshot_locked()
 {
-  if (state_path_.empty()) return;
+  StateSnapshot snap;
+  if (state_path_.empty()) return snap;
+  snap.seq = ++state_seq_;
+  for (const auto & [pid, proc] : store_.proc_info_map_) {
+    if (!proc.exited)
+      snap.content += std::to_string(pid) + " " + std::to_string(proc.starttime) + "\n";
+  }
+  // Clients of a predecessor that have not settled yet stay listed, so a
+  // daemon that crashes during the grace period still waits for them.
+  std::lock_guard<std::mutex> lock(recovery_mtx_);
+  for (const auto & [pid, starttime] : recovery_.expected) {
+    if (store_.proc_info_map_.count(pid) == 0) {
+      snap.content += std::to_string(pid) + " " + std::to_string(starttime) + "\n";
+    }
+  }
+  return snap;
+}
+
+void CommandHandlers::write_state(const StateSnapshot & snap)
+{
+  if (snap.seq == 0) return;
+  std::lock_guard<CeilingMutex> lock(state_file_mtx_);
+  // A newer snapshot is on disk already: it holds whatever this one did that
+  // is still true.
+  if (snap.seq <= state_written_seq_) return;
   const std::string tmp = state_path_ + ".tmp";
   {
     std::ofstream ofs(tmp, std::ios::trunc);
@@ -2201,20 +2267,19 @@ void CommandHandlers::persist_state_locked()
       fprintf(stderr, "agnocast_daemon: cannot write %s: %s\n", tmp.c_str(), strerror(errno));
       return;
     }
-    for (const auto & [pid, proc] : store_.proc_info_map_) {
-      if (!proc.exited) ofs << pid << " " << proc.starttime << "\n";
-    }
-    // Clients of a predecessor that have not settled yet stay listed, so a
-    // daemon that crashes during the grace period still waits for them.
-    std::lock_guard<std::mutex> lock(recovery_mtx_);
-    for (const auto & [pid, starttime] : recovery_.expected) {
-      if (store_.proc_info_map_.count(pid) == 0) ofs << pid << " " << starttime << "\n";
-    }
+    ofs << snap.content;
   }
   if (rename(tmp.c_str(), state_path_.c_str()) != 0) {
     fprintf(
       stderr, "agnocast_daemon: cannot replace %s: %s\n", state_path_.c_str(), strerror(errno));
+    return;
   }
+  state_written_seq_ = snap.seq;
+}
+
+void CommandHandlers::persist_state_locked()
+{
+  write_state(state_snapshot_locked());
 }
 
 size_t CommandHandlers::begin_recovery(const std::string & state_path)

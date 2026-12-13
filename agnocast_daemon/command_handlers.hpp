@@ -90,9 +90,19 @@ private:
   void handle_bind_thread(int fd, pid_t pid, const void * payload);
 
   void process_exit_cleanup(pid_t pid);
-  // The body of process_exit_cleanup; caller holds global_mutex_ (unique).
-  // False when pid is unknown.
+  // process_exit_cleanup in one go; caller holds global_mutex_ (unique).
+  // False when pid is unknown or being cleaned up.
   bool exit_cleanup_locked(pid_t pid, std::vector<ExitSubscriptionEntry> * unlink_subscriptions);
+  // Its steps. begin and finish: global_mutex_ unique. topic: global_mutex_
+  // shared at least; takes the topic lock itself.
+  bool exit_begin_locked(pid_t pid);
+  void exit_topic_locked(
+    TopicWrapper & topic, const TopicKey & key, pid_t pid,
+    std::vector<ExitSubscriptionEntry> * exit_subscriptions, std::vector<TopicKey> * emptied);
+  void exit_finish_locked(
+    pid_t pid, const std::vector<ExitSubscriptionEntry> & exit_subscriptions,
+    const std::vector<TopicKey> & emptied,
+    std::vector<ExitSubscriptionEntry> * unlink_subscriptions);
 
   // ---- Daemon restart recovery ----
   struct Claim
@@ -124,8 +134,22 @@ private:
   // Waits out the grace period unless the command may run during it. Called
   // first in dispatch; one atomic load outside a recovery.
   void gate_on_recovery(pid_t pid, uint32_t command);
-  // Caller holds global_mutex_ (unique). Writes the live clients' pids.
+  // The state file: the live clients' pids. A snapshot is taken under
+  // global_mutex_ (unique) and may be written after it is released, so file
+  // I/O does not hold up the other handlers; snapshots are numbered and an
+  // older one never replaces a newer one on disk.
+  struct StateSnapshot
+  {
+    uint64_t seq = 0;  // 0: nothing to write
+    std::string content;
+  };
+  StateSnapshot state_snapshot_locked();
+  void write_state(const StateSnapshot & snap);
+  // Both, under global_mutex_ (unique).
   void persist_state_locked();
+  uint64_t state_seq_ = 0;  // under global_mutex_ (unique)
+  CeilingMutex state_file_mtx_;
+  uint64_t state_written_seq_ = 0;  // under state_file_mtx_
   // Ends the grace period once every expected client is settled.
   void try_finish_recovery();
   void finish_recovery_locked();  // global_mutex_ (unique) and recovery_mtx_ held

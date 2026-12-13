@@ -51,6 +51,9 @@ struct ExitSubscriptionEntry
 struct ProcessInfo
 {
   bool exited = false;
+  // Between the first and the last step of its exit cleanup
+  // (CommandHandlers::process_exit_cleanup).
+  bool cleaning = false;
   bool is_performance_bridge_manager = false;
   pid_t pid = 0;
   // From /proc/<pid>/stat (0 when unknown); with pid, names the process in
