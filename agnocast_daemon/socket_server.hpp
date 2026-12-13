@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 #pragma once
 
+#include "ceiling_mutex.hpp"
 #include "command_handlers.hpp"
 #include "memory_allocator.hpp"
 #include "metadata_store.hpp"
@@ -51,7 +52,7 @@ public:
 private:
   // Client connections still being served. On shutdown each is shut down and
   // waited for, so no handler thread outlives the handlers it calls.
-  std::mutex clients_mtx_;
+  CeilingMutex clients_mtx_;
   std::unordered_set<int> client_fds_;
   // Open connections per client pid; the process is cleaned up when its last
   // one closes.

@@ -1,6 +1,8 @@
 // SPDX-License-Identifier: Apache-2.0
 #pragma once
 
+#include "ceiling_mutex.hpp"
+
 #include <sys/types.h>
 
 #include <cstdint>
@@ -61,7 +63,7 @@ public:
   int mempool_num() const noexcept { return static_cast<int>(entries_.size()); }
 
 private:
-  std::mutex mutex_;
+  CeilingMutex mutex_;
   std::vector<MempoolEntry> entries_;
   uint64_t mempool_size_bytes_ = 0;
 };

@@ -270,7 +270,7 @@ void drain_release_ring(TopicWrapper * wrapper, SubscriberInfo & sub)
   SubscriberChannel * channel = sub.channel.get();
   if (channel == nullptr) return;
 
-  std::lock_guard<std::mutex> lock(channel->mtx);
+  std::lock_guard<CeilingMutex> lock(channel->mtx);
   AgnocastReleaseRing & ring = channel->shm->release;
   const uint64_t head = __atomic_load_n(&ring.head, __ATOMIC_ACQUIRE);
   uint64_t tail = channel->release_tail;
@@ -547,7 +547,7 @@ void push_receive(
   SubscriberChannel * channel = sub.channel.get();
   if (channel == nullptr) return;
 
-  std::lock_guard<std::mutex> lock(channel->mtx);
+  std::lock_guard<CeilingMutex> lock(channel->mtx);
   if (channel->ipc_pending) return;
   if (sub.need_mmap_update) {
     // Publisher shm infos travel only in a receive reply.
@@ -741,6 +741,7 @@ CommandHandlers::CommandHandlers(MetadataStore & store, MemoryAllocator & alloca
   instance_(make_instance_id()),
   launch_sched_(thread_priority::self())
 {
+  thread_priority::set_ceiling(launch_sched_);
 }
 
 void CommandHandlers::send_response(int fd, int32_t error_code)
@@ -952,6 +953,7 @@ void CommandHandlers::handle_bind_thread(int fd, pid_t pid, const void * payload
         pid, req.tid, want.policy, strerror(errno));
     }
   }
+  thread_priority::note_bound(to);
   BindThreadResponse resp{};
   resp.applied = applied;
   resp.policy = to.policy;
@@ -1302,7 +1304,7 @@ void CommandHandlers::handle_receive_msg(int fd, pid_t pid, const void * payload
   // Pushing resumes once this reply has caught the subscriber up. With
   // call_again set, the rest still has to come through the request.
   if (sub_info->channel && !resp.call_again) {
-    std::lock_guard<std::mutex> lock(sub_info->channel->mtx);
+    std::lock_guard<CeilingMutex> lock(sub_info->channel->mtx);
     set_ipc_pending(*sub_info->channel, false);
   }
   fault_point("receive_before_reply");
@@ -2047,7 +2049,7 @@ void CommandHandlers::handle_attach_subscriber_channel(
 
   sub_info->channel = std::move(channel);
   {
-    std::lock_guard<std::mutex> channel_lock(sub_info->channel->mtx);
+    std::lock_guard<CeilingMutex> channel_lock(sub_info->channel->mtx);
     set_ipc_pending(*sub_info->channel, true);
   }
   send_response(fd, 0);

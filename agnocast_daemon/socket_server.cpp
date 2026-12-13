@@ -174,7 +174,7 @@ void SocketServer::accept_client()
   }
 
   {
-    std::lock_guard<std::mutex> lock(clients_mtx_);
+    std::lock_guard<CeilingMutex> lock(clients_mtx_);
     client_fds_.insert(client_fd);
     pid_connections_[cred.pid]++;
     active_clients_.fetch_add(1);
@@ -183,7 +183,7 @@ void SocketServer::accept_client()
     handle_client(client_fd, pid);
     bool last = false;
     {
-      std::lock_guard<std::mutex> lock(clients_mtx_);
+      std::lock_guard<CeilingMutex> lock(clients_mtx_);
       client_fds_.erase(client_fd);
       const auto it = pid_connections_.find(pid);
       if (it != pid_connections_.end() && --it->second == 0) {
@@ -289,7 +289,7 @@ void SocketServer::stop_clients() noexcept
 {
   shutdown_requested_.store(true);
   {
-    std::lock_guard<std::mutex> lock(clients_mtx_);
+    std::lock_guard<CeilingMutex> lock(clients_mtx_);
     for (const int fd : client_fds_) shutdown(fd, SHUT_RDWR);
   }
   for (int i = 0; i < 300 && active_clients_.load() > 0; i++) {

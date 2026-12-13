@@ -113,4 +113,57 @@ bool apply_to_self(const Sched & s)
   return true;
 }
 
+namespace
+{
+
+Sched g_ceiling;
+ApplyFn g_apply = apply_to_self;
+
+// Per handler thread: what it runs at outside locks, whether that is below the
+// ceiling, how many daemon locks it holds and whether entering raised it.
+thread_local Sched t_base;
+thread_local bool t_lowered = false;
+thread_local int t_depth = 0;
+thread_local bool t_raised = false;
+
+}  // namespace
+
+void set_ceiling(const Sched & s)
+{
+  g_ceiling = s;
+}
+
+Sched ceiling()
+{
+  return g_ceiling;
+}
+
+void note_bound(const Sched & s)
+{
+  t_base = s;
+  t_lowered = s != g_ceiling;
+}
+
+void enter_lock()
+{
+  if (t_depth++ != 0 || !t_lowered) return;
+  t_raised = g_apply(g_ceiling);
+}
+
+void leave_lock()
+{
+  if (--t_depth != 0 || !t_raised) return;
+  t_raised = false;
+  if (!g_apply(t_base)) {
+    fprintf(
+      stderr, "agnocast_daemon: could not return a handler to policy %d: %s\n", t_base.policy,
+      strerror(errno));
+  }
+}
+
+void set_apply_for_test(ApplyFn fn)
+{
+  g_apply = fn != nullptr ? fn : apply_to_self;
+}
+
 }  // namespace thread_priority

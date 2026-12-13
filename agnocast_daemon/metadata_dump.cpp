@@ -53,7 +53,7 @@ void json_array(std::ostream & out, const std::vector<T> & values)
 
 void dump_topic(const TopicWrapper & wrapper, std::ostream & out)
 {
-  std::shared_lock<std::shared_mutex> topic_lock(wrapper.topic_rwsem);
+  std::shared_lock<CeilingSharedMutex> topic_lock(wrapper.topic_rwsem);
   const TopicStruct & topic = wrapper.topic;
 
   out << "{\"name\":" << json_string(wrapper.key) << ",\"domain_id\":" << wrapper.domain_id
@@ -83,7 +83,7 @@ void dump_topic(const TopicWrapper & wrapper, std::ostream & out)
         << ",\"latest_received_entry_id\":" << sub.latest_received_entry_id;
     if (sub.channel) {
       SubscriberChannel & channel = *sub.channel;
-      std::lock_guard<std::mutex> channel_lock(channel.mtx);
+      std::lock_guard<CeilingMutex> channel_lock(channel.mtx);
       const uint64_t tail = __atomic_load_n(&channel.shm->push.tail, __ATOMIC_ACQUIRE);
       // The ids the daemon pushed and the subscriber has not consumed yet; each
       // holds this subscriber's reference until it is taken or dropped.
@@ -131,7 +131,7 @@ void dump_topic(const TopicWrapper & wrapper, std::ostream & out)
 
 void dump_metadata_json(const MetadataStore & store, std::ostream & out)
 {
-  std::shared_lock<std::shared_mutex> global_lock(store.global_mutex_);
+  std::shared_lock<CeilingSharedMutex> global_lock(store.global_mutex_);
 
   std::vector<const TopicWrapper *> topics;
   for (const auto & [key, wrapper] : store.topic_map_) topics.push_back(wrapper.get());

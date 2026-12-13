@@ -12,6 +12,12 @@ struct Sched
   int policy = 0;    // SCHED_*
   int priority = 0;  // sched_priority; 0 for non-real-time policies
   int nice = 0;      // for non-real-time policies
+
+  bool operator==(const Sched & o) const
+  {
+    return policy == o.policy && priority == o.priority && nice == o.nice;
+  }
+  bool operator!=(const Sched & o) const { return !(*this == o); }
 };
 
 // AGNOCAST_DAEMON_FOLLOW_CLIENT_PRIO=1.
@@ -32,5 +38,31 @@ Sched cap(const Sched & client, const Sched & launch);
 
 // Applies s to the calling thread. False (errno set) when the kernel refused.
 bool apply_to_self(const Sched & s);
+
+// ---- Priority ceiling for the daemon's locks ----
+//
+// A handler bound below the daemon's launch priority (BIND_THREAD) runs at the
+// ceiling while it holds any daemon lock, and at its own priority otherwise:
+// the immediate priority ceiling protocol. A task between the two priorities
+// can then not preempt a lock holder, so a high-priority handler waits for a
+// low-priority one at most for that one's critical section. It covers the
+// reader-writer locks too, which PTHREAD_PRIO_PROTECT cannot. The locks of
+// ceiling_mutex.hpp call enter_lock() before they take the lock and
+// leave_lock() after they released it; nested locks raise once.
+
+// The ceiling: every handler priority is capped at it (cap()). Set at startup.
+void set_ceiling(const Sched & s);
+Sched ceiling();
+
+// The calling thread now runs at s outside locks (s is at most the ceiling).
+void note_bound(const Sched & s);
+
+void enter_lock();
+void leave_lock();
+
+// How enter_lock()/leave_lock() change the priority; apply_to_self unless a
+// test replaces it.
+using ApplyFn = bool (*)(const Sched &);
+void set_apply_for_test(ApplyFn fn);
 
 }  // namespace thread_priority

@@ -965,9 +965,11 @@ struct RestoreEntriesRequest
  * the old one for its handler until it reconnects. Other connections, and
  * every connection of a daemon without the variable, keep the launch priority.
  *
- * The daemon's locks do not inherit priority. With handlers at different
- * priorities a low-priority handler holding one can be preempted by an
- * unrelated task, and a high-priority handler waiting for it waits as long.
+ * While a handler holds any of the daemon's locks it runs at the launch
+ * priority (a priority ceiling, ceiling_mutex.hpp), so a task between the two
+ * priorities cannot preempt it there, and a high-priority handler waits for a
+ * low-priority one at most for that one's critical section. The work outside
+ * the locks, including the wait to start, runs at the client's priority.
  * -------------------------------------------------------------------------- */
 
 /* ---- AGNOCAST_CMD_BIND_THREAD (73) ---- */

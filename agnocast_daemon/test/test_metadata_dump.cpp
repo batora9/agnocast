@@ -21,7 +21,7 @@ std::string dump(const MetadataStore & store)
 
 TopicWrapper * add_topic(MetadataStore & store, const std::string & name)
 {
-  std::unique_lock<std::shared_mutex> lock(store.global_mutex_);
+  std::unique_lock<CeilingSharedMutex> lock(store.global_mutex_);
   return store.find_or_create_topic(TopicKey{name, 0});
 }
 

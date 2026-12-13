@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 #pragma once
 
+#include "ceiling_mutex.hpp"
 #include "memory_allocator.hpp"
 #include "message_entry.hpp"
 
@@ -93,7 +94,7 @@ struct SubscriberChannel
 
   // Serializes the daemon-side accessors of this channel that may run under a
   // shared topic lock.
-  std::mutex mtx;
+  CeilingMutex mtx;
 
   // The daemon's own copies of push.head and push.ipc_pending. The shared ones
   // are only published for the subscriber, which could overwrite them.
@@ -157,7 +158,7 @@ struct TopicStruct
 
 // Equivalent of agnocast_kmod::topic_wrapper.
 // Heap-allocated (via unique_ptr in MetadataStore::topic_map_) because
-// std::shared_mutex is neither copyable nor movable.
+// its lock is neither copyable nor movable.
 struct TopicWrapper
 {
   std::string key;
@@ -166,7 +167,7 @@ struct TopicWrapper
   // Lock ordering: global_mutex_ (MetadataStore) → topic_rwsem → mutex_ (MemoryAllocator).
   // shared_lock  for queries, receive/take, and release_ref (entry ref bits are atomic).
   // unique_lock  for publish and other operations that change the entries map.
-  mutable std::shared_mutex topic_rwsem;
+  mutable CeilingSharedMutex topic_rwsem;
 
   TopicStruct topic;
   int32_t persist_tid = -1;  // see persist.hpp
@@ -203,7 +204,7 @@ class MetadataStore
 public:
   // shared_lock  when searching / reading without modifying the maps.
   // unique_lock  when inserting or erasing entries from the maps.
-  mutable std::shared_mutex global_mutex_;
+  mutable CeilingSharedMutex global_mutex_;
 
   std::unordered_map<TopicKey, std::unique_ptr<TopicWrapper>, TopicKeyHash> topic_map_;
   std::unordered_map<pid_t, ProcessInfo> proc_info_map_;
