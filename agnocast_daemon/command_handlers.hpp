@@ -5,6 +5,7 @@
 #include "metadata_store.hpp"
 #include "persist.hpp"
 #include "protocol.h"
+#include "thread_priority.hpp"
 
 #include <sys/types.h>
 
@@ -50,6 +51,9 @@ private:
   MetadataStore & store_;
   MemoryAllocator & allocator_;
   const uint64_t instance_;  // AGNOCAST_CMD_GET_INSTANCE
+  // The constructing thread's scheduling: the daemon's launch priority, which
+  // caps what BIND_THREAD gives a handler.
+  const thread_priority::Sched launch_sched_;
 
   static void send_response(int fd, int32_t error_code);
   static void send_response(
@@ -82,6 +86,8 @@ private:
   void handle_set_ros2_publisher_num(int fd, pid_t pid, const void * payload);
   void handle_notify_bridge_shutdown(int fd, pid_t pid);
   void handle_attach_subscriber_channel(int fd, pid_t pid, const void * payload, int channel_fd);
+  // Runs on the connection's own thread: sets that thread's priority.
+  void handle_bind_thread(int fd, pid_t pid, const void * payload);
 
   void process_exit_cleanup(pid_t pid);
   // The body of process_exit_cleanup; caller holds global_mutex_ (unique).

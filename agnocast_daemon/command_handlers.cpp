@@ -736,7 +736,10 @@ uint64_t make_instance_id()
 }  // namespace
 
 CommandHandlers::CommandHandlers(MetadataStore & store, MemoryAllocator & allocator)
-: store_(store), allocator_(allocator), instance_(make_instance_id())
+: store_(store),
+  allocator_(allocator),
+  instance_(make_instance_id()),
+  launch_sched_(thread_priority::self())
 {
 }
 
@@ -911,10 +914,50 @@ void CommandHandlers::dispatch(
       send_response(client_fd, 0, &resp, sizeof(resp));
       break;
     }
+    case AGNOCAST_CMD_BIND_THREAD:
+      handle_bind_thread(
+        client_fd, client_pid, hdr.payload_size == sizeof(BindThreadRequest) ? payload : nullptr);
+      break;
     default:
       send_response(client_fd, EINVAL);
       break;
   }
+}
+
+void CommandHandlers::handle_bind_thread(int fd, pid_t pid, const void * payload)
+{
+  if (payload == nullptr) {
+    send_response(fd, EINVAL);
+    return;
+  }
+  BindThreadRequest req{};
+  memcpy(&req, payload, sizeof(req));
+  thread_priority::Sched client;
+  if (!thread_priority::read_thread(pid, req.tid, &client)) {
+    send_response(fd, ESRCH);
+    return;
+  }
+  // Without the variable the handler stays at the launch priority; the
+  // answer says so (applied 0).
+  thread_priority::Sched to = launch_sched_;
+  uint32_t applied = 0;
+  if (thread_priority::follow_enabled()) {
+    const thread_priority::Sched want = thread_priority::cap(client, launch_sched_);
+    if (thread_priority::apply_to_self(want)) {
+      to = want;
+      applied = 1;
+    } else {
+      fprintf(
+        stderr, "agnocast_daemon: could not set the handler of pid=%d tid=%d to policy %d: %s\n",
+        pid, req.tid, want.policy, strerror(errno));
+    }
+  }
+  BindThreadResponse resp{};
+  resp.applied = applied;
+  resp.policy = to.policy;
+  resp.priority = to.priority;
+  resp.nice = to.nice;
+  send_response(fd, 0, &resp, sizeof(resp));
 }
 
 void CommandHandlers::handle_get_version(int fd)
@@ -2254,6 +2297,7 @@ void CommandHandlers::gate_on_recovery(pid_t pid, uint32_t command)
     case AGNOCAST_CMD_GET_VERSION:
     case AGNOCAST_CMD_GET_RECOVERY_STATUS:
     case AGNOCAST_CMD_GET_INSTANCE:
+    case AGNOCAST_CMD_BIND_THREAD:
     case AGNOCAST_CMD_RESTORE_PROCESS:
     case AGNOCAST_CMD_RESTORE_MAPPINGS:
     case AGNOCAST_CMD_RESTORE_PUBLISHER:

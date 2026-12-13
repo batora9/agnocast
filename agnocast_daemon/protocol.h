@@ -121,6 +121,9 @@ typedef enum {
    * opens reaches the daemon its first connection does. See "Connections of
    * one process" below. */
   AGNOCAST_CMD_GET_INSTANCE = 72,
+  /* Runs the connection's handler at the scheduling priority of the client
+   * thread the connection belongs to. See "Handler priority" below. */
+  AGNOCAST_CMD_BIND_THREAD = 73,
 } CommandType;
 
 /* --------------------------------------------------------------------------
@@ -947,6 +950,41 @@ struct RestoreEntriesRequest
  * its first connection gave, and treats a mismatch as a broken connection.
  * -------------------------------------------------------------------------- */
 
+/* --------------------------------------------------------------------------
+ * Handler priority
+ *
+ * Each connection is served by a daemon thread of its own, which runs at the
+ * daemon's launch priority. A per-thread connection (AGNOCAST_DAEMON_CONN_PER_THREAD)
+ * names its thread with BIND_THREAD right after GET_INSTANCE; a daemon started
+ * with AGNOCAST_DAEMON_FOLLOW_CLIENT_PRIO=1 then runs that connection's handler
+ * at the thread's policy and priority, so a request is served at the priority
+ * of the thread that waits for it. The daemon reads the priority from the
+ * kernel (the tid must be a thread of the connecting pid), so a client cannot
+ * claim one its thread does not have, and caps it at the daemon's launch
+ * priority. It is read once: a thread that changes its priority later keeps
+ * the old one for its handler until it reconnects. Other connections, and
+ * every connection of a daemon without the variable, keep the launch priority.
+ *
+ * The daemon's locks do not inherit priority. With handlers at different
+ * priorities a low-priority handler holding one can be preempted by an
+ * unrelated task, and a high-priority handler waiting for it waits as long.
+ * -------------------------------------------------------------------------- */
+
+/* ---- AGNOCAST_CMD_BIND_THREAD (73) ---- */
+/* Served during the grace period. A daemon without the command answers EINVAL,
+ * which the client ignores. */
+struct BindThreadRequest
+{
+  int32_t tid; /* the calling thread, as gettid() gives it */
+};
+struct BindThreadResponse
+{
+  uint32_t applied; /* 1 when the handler now runs at the values below */
+  int32_t policy;   /* SCHED_* the handler runs at */
+  int32_t priority; /* sched_priority (0 for non-real-time policies) */
+  int32_t nice;     /* nice value (non-real-time policies) */
+};
+
 /* ---- AGNOCAST_CMD_GET_INSTANCE (72) ---- */
 /* Request: no payload. Served during the grace period. */
 struct GetInstanceResponse
@@ -1017,6 +1055,8 @@ static_assert(
 static_assert(
   sizeof(struct RestoreEntriesRequest) == 528, "RestoreEntriesRequest must be 528 bytes");
 static_assert(sizeof(struct GetInstanceResponse) == 8, "GetInstanceResponse must be 8 bytes");
+static_assert(sizeof(struct BindThreadRequest) == 4, "BindThreadRequest must be 4 bytes");
+static_assert(sizeof(struct BindThreadResponse) == 16, "BindThreadResponse must be 16 bytes");
 static_assert(
   sizeof(struct GetRecoveryStatusResponse) == 56, "GetRecoveryStatusResponse must be 56 bytes");
 #else
