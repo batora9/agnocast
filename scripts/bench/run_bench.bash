@@ -46,6 +46,10 @@ DAEMON_ENV=""
 PUB_SHARED_TOPIC=false
 # --cpus LIST: the daemon, every client and the hog run on these CPUs (taskset).
 CPUS=""
+# --daemon-cpus LIST / --client-cpus LIST: pin the daemon and the clients
+# separately (each overrides --cpus for its side).
+DAEMON_CPUS=""
+CLIENT_CPUS=""
 # --sub-rt-priority N: subscribers at SCHED_FIFO N instead of 80.
 SUB_RT_PRIORITY=80
 # --hog PRIO:PERIOD_US:BUSY_US: a periodic CPU load (rt_hog.c) at SCHED_FIFO
@@ -73,6 +77,8 @@ while [[ $# -gt 0 ]]; do
   --daemon-env) DAEMON_ENV="$2"; shift 2 ;;
   --pub-shared-topic) PUB_SHARED_TOPIC=true; shift ;;
   --cpus) CPUS="$2"; shift 2 ;;
+  --daemon-cpus) DAEMON_CPUS="$2"; shift 2 ;;
+  --client-cpus) CLIENT_CPUS="$2"; shift 2 ;;
   --sub-rt-priority) SUB_RT_PRIORITY="$2"; shift 2 ;;
   --hog) HOG="$2"; shift 2 ;;
   -h | --help) sed -n '3,14p' "${BASH_SOURCE[0]}"; exit 0 ;;
@@ -98,6 +104,9 @@ fi
 NUM_SUB_PROCS=$((SUB_TOPICS * NUM_SUBSCRIBERS))
 CPU_PREFIX=""
 [[ -n "${CPUS}" ]] && CPU_PREFIX="taskset -c ${CPUS}"
+DAEMON_CPU_PREFIX="${CPU_PREFIX}"
+[[ -n "${DAEMON_CPUS}" ]] && DAEMON_CPU_PREFIX="taskset -c ${DAEMON_CPUS}"
+[[ -n "${CLIENT_CPUS}" ]] && CPU_PREFIX="taskset -c ${CLIENT_CPUS}"
 HOG_BIN=""
 if [[ -n "${HOG}" ]]; then
   [[ -n "${CPUS}" ]] || die "--hog needs --cpus"
@@ -159,8 +168,8 @@ fi
 if [[ -n "${DAEMON_ENV}" ]]; then
   DAEMON_LAUNCH_PREFIX="${DAEMON_LAUNCH_PREFIX:-} env ${DAEMON_ENV}"
 fi
-if [[ -n "${CPU_PREFIX}" ]]; then
-  DAEMON_LAUNCH_PREFIX="${DAEMON_LAUNCH_PREFIX:-} ${CPU_PREFIX}"
+if [[ -n "${DAEMON_CPU_PREFIX}" ]]; then
+  DAEMON_LAUNCH_PREFIX="${DAEMON_LAUNCH_PREFIX:-} ${DAEMON_CPU_PREFIX}"
 fi
 SUB_RT_PREFIX="${RT_PREFIX}"
 if [[ "${USE_RT}" == "true" && "${SUB_RT_PRIORITY}" != "80" ]]; then
@@ -199,6 +208,8 @@ echo "  Topics:      ${NUM_TOPICS}"
 echo "  Subscribers: ${NUM_SUBSCRIBERS} per topic  (${NUM_SUB_PROCS} subscriber processes)"
 [[ "${PUB_SHARED_TOPIC}" == "true" ]] && echo "  Shared topic: every publisher thread on topic 0"
 [[ -n "${CPUS}" ]] && echo "  CPUs:        ${CPUS}"
+[[ -n "${DAEMON_CPUS}" ]] && echo "  Daemon CPUs: ${DAEMON_CPUS}"
+[[ -n "${CLIENT_CPUS}" ]] && echo "  Client CPUs: ${CLIENT_CPUS}"
 [[ -n "${HOG}" ]] && echo "  Hog:         SCHED_FIFO ${HOG_PRIO}, ${HOG_BUSY_US} us every ${HOG_PERIOD_US} us"
 echo "  Rate:        ${RATE_HZ} Hz"
 echo "  Duration:    ${WARMUP}s warmup + ${DURATION}s measurement + ${PUB_KEEP_ALIVE}s keep-alive"
