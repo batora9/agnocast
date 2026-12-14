@@ -3,6 +3,7 @@
 
 #include "bench_timing.hpp"
 
+#include <sched.h>
 #include <sys/epoll.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
@@ -12,13 +13,33 @@
 #include <cerrno>
 #include <chrono>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
+#include <ctime>
 #include <stdexcept>
 #include <thread>
 #include <vector>
 
 namespace
 {
+
+int64_t mono_ns()
+{
+  timespec ts{};
+  clock_gettime(CLOCK_MONOTONIC, &ts);
+  return static_cast<int64_t>(ts.tv_sec) * 1000000000LL + ts.tv_nsec;
+}
+
+// AGNOCAST_DAEMON_RECV_SPIN_US, read once; 0 (the default) never spins.
+int64_t recv_spin_ns()
+{
+  static const int64_t v = [] {
+    const char * s = getenv("AGNOCAST_DAEMON_RECV_SPIN_US");
+    const long long us = s != nullptr ? atoll(s) : 0;
+    return us > 0 ? static_cast<int64_t>(us) * 1000 : int64_t{0};
+  }();
+  return v;
+}
 
 // Owns a descriptor received over SCM_RIGHTS until dispatch takes it. Every
 // path that rejects the message before dispatch therefore closes it, so a
@@ -217,6 +238,7 @@ void SocketServer::handle_client(int client_fd, pid_t client_pid)
     char bytes[CMSG_SPACE(sizeof(int))];
   } cmsg_buf;
 
+  int64_t last_request_ns = mono_ns();
   while (!shutdown_requested_) {
     // For SOCK_SEQPACKET, one recvmsg() delivers exactly one message (the full
     // packet sent by the client).  MSG_TRUNC would indicate buffer overflow.
@@ -227,7 +249,20 @@ void SocketServer::handle_client(int client_fd, pid_t client_pid)
     msg.msg_control = cmsg_buf.bytes;
     msg.msg_controllen = sizeof(cmsg_buf.bytes);
 
-    const ssize_t n = recvmsg(client_fd, &msg, MSG_TRUNC | MSG_CMSG_CLOEXEC);
+    // Experimental (AGNOCAST_DAEMON_RECV_SPIN_US): for this long after the
+    // last request, poll instead of sleeping, so a request finds the handler
+    // already on CPU. Meant for a daemon pinned to a CPU of its own: handlers
+    // at one priority share it round-robin through sched_yield, and only the
+    // connections that keep sending (publishers) stay in the loop.
+    const int64_t spin_ns = recv_spin_ns();
+    const bool spinning = spin_ns > 0 && mono_ns() - last_request_ns < spin_ns;
+    const ssize_t n =
+      recvmsg(client_fd, &msg, MSG_TRUNC | MSG_CMSG_CLOEXEC | (spinning ? MSG_DONTWAIT : 0));
+    if (spinning && n < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) {
+      sched_yield();
+      continue;
+    }
+    if (n > 0) last_request_ns = mono_ns();
 
     // Take the descriptor before any error path, so a rejected message does not
     // leak it. Anything beyond the first is closed: no command sends more.
