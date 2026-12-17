@@ -20,17 +20,23 @@ export AGNOCAST_DAEMON_LOG_PATH="/dev/shm/agnocast_eval.b"
 rm -f /dev/shm/agnocast_eval.a /dev/shm/agnocast_eval.b
 set +u; source /opt/ros/humble/setup.bash; source $ROOT/ws/daemon/install/setup.bash; set -u
 I=$ROOT/ws/daemon/install
+# RT_PRIORITY=<n> / DAEMON_RT_PRIORITY=<n>: clients / daemon at SCHED_FIFO n,
+# entered with chrt, so the caller's RLIMIT_RTPRIO must allow n (raise it once
+# with "sudo prlimit --pid $$ --rtprio=99:99" in the calling shell).
+CRT=""; DRT=""
+[[ "${RT_PRIORITY:-0}" -gt 0 ]] && CRT="chrt -f $RT_PRIORITY"
+[[ "${DAEMON_RT_PRIORITY:-0}" -gt 0 ]] && DRT="chrt -f $DAEMON_RT_PRIORITY"
 HEAP=$I/agnocastlib/lib/libagnocast_heaphook.so
 PUB=$I/agnocast_consistency/lib/agnocast_consistency/consistency_publisher
 SUB=$I/agnocast_consistency/lib/agnocast_consistency/consistency_subscriber
-run() { exec env LD_PRELOAD="$HEAP" AGNOCAST_BRIDGE_MODE=off AGNOCAST_NO_DISCOVERY_AGENT=1 "$@"; }
+run() { exec $CRT env LD_PRELOAD="$HEAP" AGNOCAST_BRIDGE_MODE=off AGNOCAST_NO_DISCOVERY_AGENT=1 "$@"; }
 check_env=()
 if [[ -n "${CORRUPT_HIT:-}" ]]; then
   check_env=(AGNOCAST_DAEMON_CHECK=1)
-  env "${check_env[@]}" AGNOCAST_DAEMON_FAULT_POINT=corrupt_reference AGNOCAST_DAEMON_FAULT_HIT=$CORRUPT_HIT \
+  $DRT env "${check_env[@]}" AGNOCAST_DAEMON_FAULT_POINT=corrupt_reference AGNOCAST_DAEMON_FAULT_HIT=$CORRUPT_HIT \
     "$DAEMON" > "$OUT/daemon1.log" 2>&1 &
 else
-  env ${FAULT_POINT:+AGNOCAST_DAEMON_FAULT_POINT=$FAULT_POINT AGNOCAST_DAEMON_FAULT_HIT=${FAULT_HIT:-1}} \
+  $DRT env ${FAULT_POINT:+AGNOCAST_DAEMON_FAULT_POINT=$FAULT_POINT AGNOCAST_DAEMON_FAULT_HIT=${FAULT_HIT:-1}} \
     "$DAEMON" > "$OUT/daemon1.log" 2>&1 &
 fi
 D1=$!
@@ -52,6 +58,8 @@ for i in $(seq 0 $((${EXTRA_PUB_PROCS:-0} - 1))); do
     > "$OUT/extra/p$i.log" 2>&1 &
 done
 touch "$OUT/sync/START"
+# What every thread runs at, to check the RT settings took effect.
+for p in $D1 $P "${SUBS[@]}"; do ps -L -o pid=,tid=,cls=,rtprio=,comm= -p $p 2>/dev/null; done > "$OUT/sched.txt"
 if [[ -n "${FAULT_POINT:-}${CORRUPT_HIT:-}" ]]; then
   wait $D1 2>/dev/null
 else
@@ -61,7 +69,7 @@ crashes=0
 D2=""
 for attempt in 1 2 3; do
   sleep "$OUTAGE"
-  env "${check_env[@]}" "$DAEMON" > "$OUT/daemon2_$attempt.log" 2>&1 & D2=$!
+  $DRT env "${check_env[@]}" "$DAEMON" > "$OUT/daemon2_$attempt.log" 2>&1 & D2=$!
   sleep 1.5
   if kill -0 $D2 2>/dev/null; then break; fi
   wait $D2 2>/dev/null; crashes=$((crashes + 1)); D2=""

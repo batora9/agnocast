@@ -7,6 +7,11 @@ set -euo pipefail
 #   source /opt/ros/humble/setup.bash
 #   scripts/consistency/build.bash
 #   scripts/consistency/run_paper.bash --output-dir results/consistency
+#
+# Production scheduling (clients at FIFO 80, handlers following them):
+#   AGNOCAST_DAEMON_FOLLOW_CLIENT_PRIO=1 AGNOCAST_DAEMON_CONN_PER_THREAD=1 \
+#     scripts/consistency/run_paper.bash --rt-priority 80 --daemon-rt-priority 90 \
+#     --output-dir results/consistency_rt
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 # shellcheck source=../bench/common.bash
@@ -19,6 +24,9 @@ GOLDEN_REPEATS=3
 OUTPUT_DIR="${BENCH_ROOT}/results/consistency"
 QOS_DEPTH=10
 NUM_SUBSCRIBERS=4
+RT_ARGS=()
+RT_PRIORITY=0
+DAEMON_RT_PRIORITY=0
 
 while [[ $# -gt 0 ]]; do
   case "$1" in
@@ -29,12 +37,16 @@ while [[ $# -gt 0 ]]; do
   --output-dir) OUTPUT_DIR="$2"; shift 2 ;;
   --qos-depth) QOS_DEPTH="$2"; shift 2 ;;
   --num-subscribers) NUM_SUBSCRIBERS="$2"; shift 2 ;;
-  -h | --help) sed -n '3,12p' "${BASH_SOURCE[0]}"; exit 0 ;;
+  --rt-priority) RT_PRIORITY="$2"; RT_ARGS+=(--rt-priority "$2"); shift 2 ;;
+  --daemon-rt-priority) DAEMON_RT_PRIORITY="$2"; RT_ARGS+=(--daemon-rt-priority "$2"); shift 2 ;;
+  -h | --help) sed -n '3,17p' "${BASH_SOURCE[0]}"; exit 0 ;;
   *) die "unknown option: $1" ;;
   esac
 done
 
 mkdir -p "${OUTPUT_DIR}"
+# Once here, so the trials below inherit the limit instead of each asking sudo.
+ensure_rtprio_limit "${RT_PRIORITY}" "${DAEMON_RT_PRIORITY}"
 
 for backend in "${BACKENDS[@]}"; do
   validate_backend "${backend}"
@@ -50,6 +62,7 @@ for backend in "${BACKENDS[@]}"; do
         --signal int \
         --qos-depth "${QOS_DEPTH}" \
         --num-subscribers "${NUM_SUBSCRIBERS}" \
+        ${RT_ARGS[@]+"${RT_ARGS[@]}"} \
         --output-dir "${golden_dir}/run_${i}"
     done
     python3 "${SCRIPT_DIR}/summarize.py" --check-golden "${golden_dir}" \
@@ -64,6 +77,7 @@ for backend in "${BACKENDS[@]}"; do
         --signal kill \
         --qos-depth "${QOS_DEPTH}" \
         --num-subscribers "${NUM_SUBSCRIBERS}" \
+        ${RT_ARGS[@]+"${RT_ARGS[@]}"} \
         --output-dir "${cell}/kill/run_${i}"
     done
   done

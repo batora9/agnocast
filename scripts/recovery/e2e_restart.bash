@@ -18,12 +18,18 @@ set +u; source /opt/ros/humble/setup.bash; source $ROOT/ws/daemon/install/setup.
 HEAP=$ROOT/ws/daemon/install/agnocastlib/lib/libagnocast_heaphook.so
 PUB=$ROOT/ws/daemon/install/agnocast_bench_publisher/lib/agnocast_bench_publisher/bench_publisher
 SUB=$ROOT/ws/daemon/install/agnocast_bench_subscriber/lib/agnocast_bench_subscriber/bench_subscriber
-env ${FAULT_POINT:+AGNOCAST_DAEMON_FAULT_POINT=$FAULT_POINT AGNOCAST_DAEMON_FAULT_HIT=${FAULT_HIT:-1}}   "$DAEMON" > "$OUT/daemon1.log" 2>&1 &
+# RT_PRIORITY=<n> / DAEMON_RT_PRIORITY=<n>: clients / daemon at SCHED_FIFO n,
+# entered with chrt, so the caller's RLIMIT_RTPRIO must allow n (raise it once
+# with "sudo prlimit --pid $$ --rtprio=99:99" in the calling shell).
+CRT=""; DRT=""
+[[ "${RT_PRIORITY:-0}" -gt 0 ]] && CRT="chrt -f $RT_PRIORITY"
+[[ "${DAEMON_RT_PRIORITY:-0}" -gt 0 ]] && DRT="chrt -f $DAEMON_RT_PRIORITY"
+$DRT env ${FAULT_POINT:+AGNOCAST_DAEMON_FAULT_POINT=$FAULT_POINT AGNOCAST_DAEMON_FAULT_HIT=${FAULT_HIT:-1}}   "$DAEMON" > "$OUT/daemon1.log" 2>&1 &
 D1=$!
 for _ in $(seq 50); do [[ -S /tmp/agnocast_daemon.sock ]] && break; sleep 0.1; done
 common=(-p topic_prefix:=/e2e -p topic_index:=0 -p rate_hz:=100.0 -p duration_sec:=${DURATION}.0
   -p warmup_sec:=1.0 -p keep_alive_sec:=2.0 -p qos_depth:=10 -p output_dir:="$OUT/res" -p sync_dir:="$OUT/sync")
-run() { exec env LD_PRELOAD="$HEAP" AGNOCAST_BRIDGE_MODE=off AGNOCAST_NO_DISCOVERY_AGENT=1 "$@"; }
+run() { exec $CRT env LD_PRELOAD="$HEAP" AGNOCAST_BRIDGE_MODE=off AGNOCAST_NO_DISCOVERY_AGENT=1 "$@"; }
 run "$PUB" --ros-args "${common[@]}" -p num_threads:=$PUB_THREADS > "$OUT/pub.log" 2>&1 & P=$!
 for _ in $(seq 100); do ls "$OUT"/sync/pub_*.ready >/dev/null 2>&1 && break; sleep 0.1; done
 SUBS=()
@@ -42,14 +48,14 @@ if [[ -n "${FAULT_POINT:-}" ]]; then
   wait $D1 2>/dev/null
   echo "daemon died at fault point $FAULT_POINT (hit ${FAULT_HIT:-1})" > "$OUT/events"
   sleep "$OUTAGE"
-  "$DAEMON" > "$OUT/daemon2.log" 2>&1 &
+  $DRT "$DAEMON" > "$OUT/daemon2.log" 2>&1 &
   D2=$!
 elif [[ "$KILL_AT" != none ]]; then
   sleep "$KILL_AT"
   kill -9 $D1; wait $D1 2>/dev/null
   echo "killed daemon at ${KILL_AT}s" > "$OUT/events"
   sleep "$OUTAGE"
-  "$DAEMON" > "$OUT/daemon2.log" 2>&1 &
+  $DRT "$DAEMON" > "$OUT/daemon2.log" 2>&1 &
   D2=$!
 fi
 touch "$OUT/events" "$OUT/daemon2.log"

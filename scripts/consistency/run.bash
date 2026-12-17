@@ -15,6 +15,16 @@ set -euo pipefail
 #     snapshot membership.
 #   publisher crash — wait --cleanup-wait-sec, pause holders, snapshot, then
 #     DROP holder refs and snapshot again (after_drop.json).
+#
+# Real-time scheduling (off by default):
+#   --rt-priority N         publisher and subscribers at SCHED_FIFO N
+#   --daemon-rt-priority N  the daemon launched at SCHED_FIFO N
+# The observer stays SCHED_OTHER. Daemon and client knobs such as
+# AGNOCAST_DAEMON_FOLLOW_CLIENT_PRIO=1 or AGNOCAST_DAEMON_CONN_PER_THREAD=1 are
+# taken from the environment. Instead of starting every process under sudo
+# (whose PID would then be the one a SIGKILL hits), the shell's RLIMIT_RTPRIO is
+# raised once with sudo prlimit, so the processes can enter SCHED_FIFO with chrt
+# themselves and the daemon can move its handlers between priorities.
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 # shellcheck source=../bench/common.bash
@@ -57,6 +67,8 @@ CLEANUP_WAIT_SEC="1"
 FLUSH_WINDOW_SEC="1"
 WAIT_TIMEOUT_SEC="15"
 TRACE_FILE=""
+RT_PRIORITY=0
+DAEMON_RT_PRIORITY=0
 
 while [[ $# -gt 0 ]]; do
   case "$1" in
@@ -72,7 +84,9 @@ while [[ $# -gt 0 ]]; do
   --flush-window-sec) FLUSH_WINDOW_SEC="$2"; shift 2 ;;
   --wait-timeout-sec) WAIT_TIMEOUT_SEC="$2"; shift 2 ;;
   --trace-file) TRACE_FILE="$2"; shift 2 ;;
-  -h | --help) sed -n '3,15p' "${BASH_SOURCE[0]}"; exit 0 ;;
+  --rt-priority) RT_PRIORITY="$2"; shift 2 ;;
+  --daemon-rt-priority) DAEMON_RT_PRIORITY="$2"; shift 2 ;;
+  -h | --help) sed -n '3,25p' "${BASH_SOURCE[0]}"; exit 0 ;;
   *) die "unknown option: $1" ;;
   esac
 done
@@ -83,6 +97,13 @@ validate_backend "${BACKEND}"
 [[ "${SIGNAL}" == "int" || "${SIGNAL}" == "kill" ]] || die "--signal must be int or kill"
 [[ "${NUM_SUBSCRIBERS}" -ge 2 ]] || die "--num-subscribers must be >= 2"
 OUTPUT_DIR="${OUTPUT_DIR:-${BENCH_ROOT}/results/consistency/${BACKEND}_${CRASH_ROLE}_${SIGNAL}}"
+
+CLIENT_RT_PREFIX=""
+if [[ "${RT_PRIORITY}" -gt 0 || "${DAEMON_RT_PRIORITY}" -gt 0 ]]; then
+  ensure_rtprio_limit "${RT_PRIORITY}" "${DAEMON_RT_PRIORITY}"
+fi
+[[ "${RT_PRIORITY}" -gt 0 ]] && CLIENT_RT_PREFIX="chrt -f ${RT_PRIORITY}"
+[[ "${DAEMON_RT_PRIORITY}" -gt 0 ]] && DAEMON_LAUNCH_PREFIX="chrt -f ${DAEMON_RT_PRIORITY}"
 
 source_consistency_ws "${BACKEND}"
 HEAPHOOK_LIB="$(heaphook_lib "${BACKEND}")"
@@ -192,7 +213,9 @@ launch_env() {
 bg_launch() {
   local log="$1"
   shift
-  env \
+  # chrt execs env, which execs the node: $! stays the node's PID.
+  # shellcheck disable=SC2086
+  ${CLIENT_RT_PREFIX} env \
     LD_LIBRARY_PATH="${CONS_LD_LIBRARY_PATH}" \
     LD_PRELOAD="${HEAPHOOK_LIB}" \
     AGNOCAST_BRIDGE_MODE=off \
@@ -259,6 +282,18 @@ if ! launch_env "${OBS_BIN}" --ros-args \
   >"${LOG_DIR}/observer_wait.log" 2>&1; then
   die "topology did not reach 1 publisher / ${NUM_SUBSCRIBERS} subscribers. See ${LOG_DIR}/observer_wait.log"
 fi
+
+# Record what every thread runs at, so a trial shows whether the RT settings
+# (and a handler following its client's priority) took effect.
+{
+  for pid in "${PUB_PID}" "${SUB_PIDS[@]}"; do
+    ps -L -o pid=,tid=,cls=,rtprio=,comm= -p "${pid}" 2>/dev/null || true
+  done
+  if [[ "${BACKEND}" == "daemon" ]]; then
+    dpid=$(pgrep -n -x agnocast_daemon 2>/dev/null || true)
+    [[ -n "${dpid}" ]] && ps -L -o pid=,tid=,cls=,rtprio=,comm= -p "${dpid}" 2>/dev/null || true
+  fi
+} >"${OUTPUT_DIR}/sched.txt"
 
 touch "${SYNC_DIR}/START"
 

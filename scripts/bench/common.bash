@@ -73,6 +73,25 @@ source_backend_ws() {
   set -u
 }
 
+# Raise this shell's RLIMIT_RTPRIO to the largest of the given priorities (and
+# keep it if it is already that high), so it and its children can enter
+# SCHED_FIFO with chrt without running as root. Prompts for sudo once; a parent
+# script that calls it first spares its children the prompt.
+ensure_rtprio_limit() {
+  local need=0 p cur
+  for p in "$@"; do
+    [[ "${p}" -gt "${need}" ]] && need="${p}"
+  done
+  [[ "${need}" -gt 0 ]] || return 0
+  cur=$(ulimit -r)
+  if [[ "${cur}" == "unlimited" || "${cur}" -ge "${need}" ]]; then
+    return 0
+  fi
+  echo "==> Raising RLIMIT_RTPRIO of this shell to ${need} (sudo prlimit)"
+  sudo prlimit --pid $$ --rtprio="${need}:${need}" ||
+    die "could not raise RLIMIT_RTPRIO; SCHED_FIFO ${need} needs it"
+}
+
 # --- Daemon lifecycle --------------------------------------------------------
 
 daemon_running() { [[ -S "${AGNOCAST_DAEMON_SOCKET_PATH}" ]]; }
