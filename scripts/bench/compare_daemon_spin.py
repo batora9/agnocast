@@ -1,5 +1,7 @@
 #!/usr/bin/env python3
-"""Compare the conditions of run_daemon_spin.bash (pooled samples, us).
+"""Compare the conditions under <root>/<condition>/<case>/run_<n>/iter_<m>/
+(pooled samples, us). Used by run_daemon_spin.bash and
+run_daemon_regression.bash.
 
   python3 scripts/bench/compare_daemon_spin.py results/daemon_spin
 """
@@ -29,14 +31,18 @@ def load(pattern, col):
 
 def main():
     root = sys.argv[1]
-    conds = [c for c in ('base', 'pin', 'pin_spin') if os.path.isdir(os.path.join(root, c))]
+    order = ['base', 'pin', 'pin_spin', 'old', 'new', 'adaptive', 'fixed', 'prio90', 'prio80']
+    conds = sorted((c for c in os.listdir(root) if os.path.isdir(os.path.join(root, c))),
+                   key=lambda c: (order.index(c) if c in order else len(order), c))
     cases = sorted({os.path.basename(p) for c in conds for p in glob.glob(os.path.join(root, c, '*'))},
                    key=lambda s: (int(s[1:].split('s')[0]), int(s.split('s')[-1])))
     metrics = [
         ('e2e', 'subscriber_*_latencies.csv', 'e2e_latency_ns'),
         ('publish', 'publisher_*_latencies.csv', 'publish_latency_ns'),
+        ('pub_ipc', 'publisher_*_latencies.csv', 'publish_ipc_ns'),
         ('ipc_up', 'publisher_*_latencies.csv', 'ipc_up_ns'),
         ('ipc_down', 'publisher_*_latencies.csv', 'ipc_down_ns'),
+        ('receive', 'subscriber_*_latencies.csv', 'receive_ipc_ns'),
     ]
     print('pooled over iterations, us')
     for case in cases:
