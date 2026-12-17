@@ -172,8 +172,12 @@ if [[ -n "${DAEMON_CPU_PREFIX}" ]]; then
   DAEMON_LAUNCH_PREFIX="${DAEMON_LAUNCH_PREFIX:-} ${DAEMON_CPU_PREFIX}"
 fi
 SUB_RT_PREFIX="${RT_PREFIX}"
+SUB_RT_ENV="${RT_ENV}"
 if [[ "${USE_RT}" == "true" && "${SUB_RT_PRIORITY}" != "80" ]]; then
   SUB_RT_PREFIX="sudo chrt -f ${SUB_RT_PRIORITY}"
+  # The subscriber re-applies this priority to its executor thread just before
+  # spinning, so it must match the chrt one, or the callback runs at 80.
+  SUB_RT_ENV="AGNOCAST_BENCH_RT_PRIORITY=${SUB_RT_PRIORITY}"
 fi
 
 cleanup() {
@@ -327,7 +331,7 @@ for iter in $(seq 0 $((ITERATIONS - 1))); do
     for topic_idx in $(seq 0 $((SUB_TOPICS - 1))); do
       # shellcheck disable=SC2086
       ${SUB_RT_PREFIX} ${CPU_PREFIX} env LD_LIBRARY_PATH="${BENCH_LD_LIBRARY_PATH}" LD_PRELOAD="${HEAPHOOK_LIB}" AGNOCAST_BRIDGE_MODE=off \
-      AGNOCAST_NO_DISCOVERY_AGENT=1 ${RT_ENV} ${CLIENT_ENV} \
+      AGNOCAST_NO_DISCOVERY_AGENT=1 ${SUB_RT_ENV} ${CLIENT_ENV} \
         "${SUB_BIN}" --ros-args \
         -p topic_prefix:="${TOPIC_PREFIX}" \
         -p topic_index:="${topic_idx}" \
