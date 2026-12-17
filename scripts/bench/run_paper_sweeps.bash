@@ -11,6 +11,13 @@ set -euo pipefail
 #   scripts/bench/run_paper_sweeps.bash --daemon-rt-priority 90 --warmup 10 \
 #     --output-dir results/paper_fifo90_warmup10
 #
+# Production handler priority (handlers follow their client thread, ceiling at
+# the daemon's launch priority, protocol.h "Handler priority"):
+#   scripts/bench/run_paper_sweeps.bash --daemon-rt-priority 90 --skip-kmod \
+#     --kmod-data results/paper_fifo90_warmup2_2.4.1/kmod \
+#     --client-env AGNOCAST_DAEMON_CONN_PER_THREAD=1 \
+#     --daemon-env AGNOCAST_DAEMON_FOLLOW_CLIENT_PRIO=1
+#
 # Skip C-state lock (Turbo off / freq pin / mqueue limits still applied):
 #   scripts/bench/run_paper_sweeps.bash --no-cstate
 #
@@ -32,6 +39,8 @@ DAEMON_RT_PRIORITY=0
 SKIP_KMOD=0
 KMOD_DATA=""
 WARMUP=2
+CLIENT_ENV=""
+DAEMON_ENV=""
 
 while [[ $# -gt 0 ]]; do
   case "$1" in
@@ -41,9 +50,11 @@ while [[ $# -gt 0 ]]; do
   --skip-kmod) SKIP_KMOD=1; shift ;;
   --kmod-data) KMOD_DATA="$2"; shift 2 ;;
   --warmup) WARMUP="$2"; shift 2 ;;
+  --client-env) CLIENT_ENV="$2"; shift 2 ;;
+  --daemon-env) DAEMON_ENV="$2"; shift 2 ;;
   --output-dir) OUTPUT_DIR="$2"; shift 2 ;;
   -h | --help)
-    sed -n '3,22p' "${BASH_SOURCE[0]}"
+    sed -n '3,28p' "${BASH_SOURCE[0]}"
     exit 0
     ;;
   *)
@@ -107,6 +118,9 @@ fi
 if [[ "${DAEMON_RT_PRIORITY}" -gt 0 ]]; then
   COMPARE_ARGS+=(--daemon-rt-priority "${DAEMON_RT_PRIORITY}")
 fi
+
+[[ -n "${CLIENT_ENV}" ]] && COMPARE_ARGS+=(--client-env "${CLIENT_ENV}")
+[[ -n "${DAEMON_ENV}" ]] && COMPARE_ARGS+=(--daemon-env "${DAEMON_ENV}")
 
 bash "${SCRIPT_DIR}/compare.bash" "${COMPARE_ARGS[@]}"
 

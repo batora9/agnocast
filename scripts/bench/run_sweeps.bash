@@ -49,6 +49,8 @@ while [[ $# -gt 0 ]]; do
   --event-budget) EVENT_BUDGET="$2"; shift 2 ;;
   --no-rt) EXTRA_ARGS+=(--no-rt); shift ;;
   --daemon-rt-priority) EXTRA_ARGS+=(--daemon-rt-priority "$2"); shift 2 ;;
+  --client-env) EXTRA_ARGS+=(--client-env "$2"); shift 2 ;;
+  --daemon-env) EXTRA_ARGS+=(--daemon-env "$2"); shift 2 ;;
   -h | --help) sed -n '3,21p' "${BASH_SOURCE[0]}"; exit 0 ;;
   *) die "unknown option: $1" ;;
   esac
