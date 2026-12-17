@@ -38,7 +38,8 @@ def row(label, per_iter):
 
 
 def iters(cond_dir):
-    return sorted(glob.glob(os.path.join(cond_dir, "iter_*")))
+    return sorted(glob.glob(os.path.join(cond_dir, "iter_*"))
+                  + glob.glob(os.path.join(cond_dir, "run_*", "iter_*")))
 
 
 def publish(cond_dir, threads):
@@ -76,7 +77,7 @@ def hog(cond_dir):
 
 def main():
     root = sys.argv[1] if len(sys.argv) > 1 else "results/mixed_prio"
-    conds = [c for c in ("base", "follow_nopi", "follow") if os.path.isdir(os.path.join(root, c))]
+    conds = [c for c in ("base", "follow_nopi", "follow_prev", "follow") if os.path.isdir(os.path.join(root, c))]
     print("latencies in us")
     for title, fn in (("publish", publish), ("end-to-end", e2e)):
         print(f"\n== {title}")
